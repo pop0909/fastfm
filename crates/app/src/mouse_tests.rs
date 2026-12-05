@@ -1758,9 +1758,14 @@ fn admin_prompt_rename_new_folder_trash_and_run_as_admin_menu() {
 
 fn two_tabs(h: &mut H) {
     h.click("p0.newtab");
-    h.dclick("p0.item.aaa_dir");
+    h.settle();
+    // 不靠雙擊時序（滿載時偶爾不算雙擊）：直接進資料夾
+    let c = h.ctx.clone();
+    let p = h.app.panes[0].tab().path.join("aaa_dir");
+    h.app.panes[0].tab_mut().navigate(p, &c);
     h.settle();
     assert_eq!(h.app.panes[0].tabs.len(), 2);
+    assert!(h.app.panes[0].tab().path.ends_with("aaa_dir"));
 }
 
 #[test]
@@ -1902,4 +1907,29 @@ fn multiwindow_drag_tab_out_merge_back_and_close_root() {
     let app = &mut h.app;
     let out = h.ctx.run(raw, |ctx| app.ui(ctx));
     assert!(!out.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::CancelClose));
+}
+
+#[test]
+fn multiwindow_overlap_picks_most_recent_window() {
+    let d = data();
+    let r = tempfile::tempdir().unwrap();
+    let mut h = H::new(d.path(), r.path());
+    h.keym(CTRL, Key::N);
+    h.keym(CTRL, Key::N);
+    h.settle();
+    assert_eq!(h.app.wins.len(), 2);
+    let g = |x: f32| crate::app::WinGeom { pos: Some([x, 0.0]), size: Some([1000.0, 800.0]), inner: Some([x, 30.0]) };
+    h.app.root_geom = g(0.0);
+    h.app.wins[0].geom = g(100.0);
+    h.app.wins[1].geom = g(200.0);
+    let (a, b) = (h.app.wins[0].vid, h.app.wins[1].vid);
+    let at = Pos2::new(500.0, 300.0);
+    assert_eq!(h.app.window_at(at, 999), Some(b), "最新開的在最上層");
+    assert_eq!(h.app.window_at(at, b), Some(0), "排除來源視窗；第二次 Ctrl+N 時主視窗比 a 新");
+    assert_eq!(h.app.window_at(Pos2::new(1050.0, 300.0), b), Some(a));
+    // 點主視窗 → 主視窗變最上層
+    h.click("p0.bg");
+    assert_eq!(h.app.window_at(at, 999), Some(0));
+    assert_eq!(h.app.window_at(Pos2::new(1150.0, 300.0), 999), Some(b), "只有最右邊的視窗蓋到那裡");
+    assert_eq!(h.app.window_at(Pos2::new(500.0, 10.0), 999), None, "標題列不算內容區");
 }

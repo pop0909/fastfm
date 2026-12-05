@@ -808,6 +808,8 @@ dependencies = [
  "memchr",
  "rayon",
  "regex",
+ "serde",
+ "serde_json",
  "tempfile",
  "trash",
  "windows-sys 0.59.0",

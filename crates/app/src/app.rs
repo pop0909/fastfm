@@ -214,6 +214,8 @@ pub struct WinState {
     /// 目前位置（存設定用）
     pub geom: WinGeom,
     pub close: bool,
+    /// 最後操作的先後（重疊時，分頁放到最上層＝最近用過的視窗）
+    pub z: u64,
 }
 
 /// 視窗相關的請求：在所有視窗畫完後統一處理
@@ -278,6 +280,7 @@ impl WinState {
             init: geom,
             geom,
             close: false,
+            z: 0,
         }
     }
     fn tab_count(&self) -> usize {
@@ -354,6 +357,8 @@ pub struct App {
     /// 對話框與工具視窗顯示在哪個視窗（最後操作的那個）
     pub dlg_win: u64,
     quitting: bool,
+    z_counter: u64,
+    root_z: u64,
     /// 測試用：在主 viewport 裡畫這個子視窗
     pub view_child: Option<u64>,
 }
@@ -396,7 +401,9 @@ impl App {
                 let a = make_pane(ctx, &s, ws.panes.first(), None, false);
                 let b = make_pane(ctx, &s, ws.panes.get(1), None, true);
                 let geom = WinGeom { pos: ws.pos, size: ws.size, inner: None };
-                wins.push(WinState::new(i as u64 + 1, [a, b], if ws.dual { ws.active_pane.min(1) } else { 0 }, ws.dual, geom));
+                let mut w = WinState::new(i as u64 + 1, [a, b], if ws.dual { ws.active_pane.min(1) } else { 0 }, ws.dual, geom);
+                w.z = i as u64 + 1;
+                wins.push(w);
             }
         }
         let next_vid = wins.len() as u64 + 1;
@@ -473,6 +480,8 @@ impl App {
             win_reqs: vec![],
             dlg_win: 0,
             quitting: false,
+            z_counter: next_vid,
+            root_z: 0,
             view_child: None,
             s,
         }
@@ -1749,8 +1758,13 @@ impl App {
         let root = self.cur_win == 0;
         let modal = self.confirm.is_some() || self.conflict.is_some() || self.admin_ask.is_some() || self.show_settings || self.rename_tool.open || self.dupes.open || self.space.open;
         // 對話框跟著最後操作的視窗；開著對話框時不搬家
-        if !modal && ctx.input(|i| i.pointer.any_pressed() || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))) {
-            self.dlg_win = self.cur_win;
+        let touched = ctx.input(|i| i.pointer.any_pressed() || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. }) || matches!(e, egui::Event::WindowFocused(true))));
+        if touched {
+            let v = self.cur_win;
+            self.raise(v);
+            if !modal {
+                self.dlg_win = v;
+            }
         }
         if self.dlg_win != 0 && !self.wins.iter().any(|w| w.vid == self.dlg_win && !w.close) {
             self.dlg_win = 0;
@@ -3002,6 +3016,17 @@ impl crate::pane::Tab {
 
 // ───────── 多視窗 ─────────
 impl App {
+    /// 記下視窗被用到的先後
+    fn raise(&mut self, vid: u64) {
+        self.z_counter += 1;
+        let z = self.z_counter;
+        if vid == 0 {
+            self.root_z = z;
+        } else if let Some(k) = self.win_index(vid) {
+            self.wins[k].z = z;
+        }
+    }
+
     fn win_index(&self, vid: u64) -> Option<usize> {
         self.wins.iter().position(|w| w.vid == vid)
     }
@@ -3120,6 +3145,7 @@ impl App {
     }
 
     fn apply_win_reqs(&mut self, ctx: &egui::Context) {
+        let had_reqs = !self.win_reqs.is_empty();
         for r in std::mem::take(&mut self.win_reqs) {
             match r {
                 WinReq::New { tab, at } => self.open_window(tab, at, ctx),
@@ -3135,6 +3161,9 @@ impl App {
         }
         if self.wins.iter().any(|w| w.close) {
             self.wins.retain(|w| !w.close);
+            if !had_reqs {
+                self.status = if self.wins.is_empty() { "已關閉視窗".into() } else { format!("已關閉視窗（還有 {} 個）", self.wins.len() + 1) };
+            }
         }
     }
 
@@ -3154,6 +3183,7 @@ impl App {
         };
         let geom = WinGeom { pos, size: Some(size), inner: None };
         self.wins.push(WinState::new(vid, [Pane::new(vec![tab], 0), Pane::new(vec![right], 0)], 0, false, geom));
+        self.raise(vid);
         self.dlg_win = vid;
         self.status = format!("已開新視窗（共 {} 個）", self.wins.len() + 1);
         self.log_actions.push(format!("win-new {}", vid));
@@ -3166,10 +3196,17 @@ impl App {
             (Some(o), Some(s)) => at.x >= o[0] && at.y >= o[1] && at.x < o[0] + s[0] && at.y < o[1] + s[1],
             _ => false,
         };
+        // 重疊時選最近用過（最上層）的視窗
+        let mut best: Option<(u64, u64)> = None;
         if except != 0 && hit(&self.root_geom) {
-            return Some(0);
+            best = Some((self.root_z, 0));
         }
-        self.wins.iter().find(|w| !w.close && w.vid != except && hit(&w.geom)).map(|w| w.vid)
+        for w in self.wins.iter().filter(|w| !w.close && w.vid != except && hit(&w.geom)) {
+            if best.map_or(true, |(z, _)| w.z >= z) {
+                best = Some((w.z, w.vid));
+            }
+        }
+        best.map(|(_, v)| v)
     }
 
     /// 分頁拖到視窗外放開：併到底下的視窗，沒有就開新視窗
@@ -3219,6 +3256,7 @@ impl App {
                 *active = tp;
                 let id = if t == 0 { egui::ViewportId::ROOT } else { Self::child_viewport_id(t) };
                 ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
+                self.raise(t);
                 self.dlg_win = t;
                 self.status = "已把分頁移到另一個視窗".into();
                 self.log_actions.push(format!("tab-to-window {}", t));
