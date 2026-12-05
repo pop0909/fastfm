@@ -312,10 +312,12 @@ pub enum Cmd {
     ToggleHidden,
     ToggleExt,
     NewWindow,
+    Redo,
+    CopyPath,
 }
 
 impl Cmd {
-    pub const ALL: [Cmd; 32] = [
+    pub const ALL: [Cmd; 34] = [
         Cmd::NewTab,
         Cmd::CloseTab,
         Cmd::NextTab,
@@ -348,6 +350,8 @@ impl Cmd {
         Cmd::ToggleHidden,
         Cmd::ToggleExt,
         Cmd::NewWindow,
+        Cmd::Redo,
+        Cmd::CopyPath,
     ];
     pub fn id(&self) -> &'static str {
         match self {
@@ -383,6 +387,8 @@ impl Cmd {
             Cmd::ToggleHidden => "toggle_hidden",
             Cmd::ToggleExt => "toggle_ext",
             Cmd::NewWindow => "new_window",
+            Cmd::Redo => "redo",
+            Cmd::CopyPath => "copy_path",
         }
     }
     pub fn label(&self) -> &'static str {
@@ -415,10 +421,12 @@ impl Cmd {
             Cmd::ViewGrid => "大圖示檢視",
             Cmd::PrevTab => "上一個分頁",
             Cmd::ReopenTab => "重新開啟關閉的分頁",
-            Cmd::Undo => "復原（移動／重新命名／新資料夾）",
+            Cmd::Undo => "復原（移動／重新命名／新增／複製／刪除）",
             Cmd::ToggleHidden => "顯示／隱藏隱藏的項目",
             Cmd::ToggleExt => "顯示／隱藏副檔名",
             Cmd::NewWindow => "新視窗",
+            Cmd::Redo => "取消復原（移動／重新命名）",
+            Cmd::CopyPath => "複製為路徑",
         }
     }
     pub fn default_key(&self) -> &'static str {
@@ -455,6 +463,8 @@ impl Cmd {
             Cmd::ToggleHidden => "Ctrl+H",
             Cmd::ToggleExt => "Ctrl+Shift+H",
             Cmd::NewWindow => "Ctrl+N",
+            Cmd::Redo => "Ctrl+Y",
+            Cmd::CopyPath => "Ctrl+Shift+C",
         }
     }
 }

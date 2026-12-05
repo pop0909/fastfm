@@ -53,6 +53,38 @@ enum Confirm {
     FmMissing { registered: PathBuf },
 }
 
+pub struct ShortcutDlg {
+    pub pi: usize,
+    pub dir: PathBuf,
+    pub target: String,
+    pub name: String,
+    pub err: Option<String>,
+    /// 第一次顯示時把游標放進目標欄
+    pub focused: bool,
+}
+
+/// 復原／取消復原後要重新整理的資料夾
+fn undo_dirs(rec: &UndoRec) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = vec![];
+    let mut add = |p: &std::path::Path| {
+        if let Some(d) = p.parent() {
+            if !dirs.iter().any(|x| x == d) {
+                dirs.push(d.to_path_buf());
+            }
+        }
+    };
+    match rec {
+        UndoRec::Moved(v) => v.iter().for_each(|(a, b)| {
+            add(a);
+            add(b);
+        }),
+        UndoRec::Renamed { from, .. } => add(from),
+        UndoRec::NewFolder(p) | UndoRec::NewFile { path: p, .. } => add(p),
+        UndoRec::Copied(v) | UndoRec::Trashed(v) => v.iter().for_each(|p| add(p)),
+    }
+    dirs
+}
+
 struct OpDone {
     msg: String,
     refresh: Vec<PathBuf>,
@@ -365,6 +397,10 @@ pub struct App {
     job: Option<Job>,
     conflict: Option<ConflictAsk>,
     pub undo: Option<UndoRec>,
+    /// 取消復原（只有移動與重新命名）
+    pub redo: Option<UndoRec>,
+    /// 建立捷徑對話框
+    pub shortcut_dlg: Option<ShortcutDlg>,
     /// 測試用：新工作一開始就暫停
     pub job_start_paused: bool,
     /// 提權執行器（測試時換成假的）
@@ -411,6 +447,7 @@ impl App {
 
     pub fn with_ctx(ctx: &egui::Context, args: Args, s: Settings, persist: bool) -> App {
         crate::fonts::install(ctx);
+        crate::shellx::start_load(Some(ctx.clone()));
         let mut s = s;
         if args.single {
             s.dual = false;
@@ -506,6 +543,8 @@ impl App {
             job: None,
             conflict: None,
             undo: None,
+            redo: None,
+            shortcut_dlg: None,
             job_start_paused: false,
             elevator: crate::elevated::default_elevator(),
             admin_ask: None,
@@ -688,7 +727,13 @@ impl App {
                         format!("{}{}", msg, note)
                     };
                     let select = rep.done.first().and_then(|d| d.1.file_name()).map(|n| n.to_string_lossy().into_owned());
-                    let undo = if mov && !rep.done.is_empty() { Some(UndoRec::Moved(rep.done.clone())) } else { None };
+                    let undo = if rep.done.is_empty() {
+                        None
+                    } else if mov {
+                        Some(UndoRec::Moved(rep.done.clone()))
+                    } else {
+                        Some(UndoRec::Copied(rep.done.iter().map(|d| d.1.clone()).collect()))
+                    };
                     (OpDone { msg, refresh, trashed: vec![], select }, undo)
                 }
                 JobKind::Extract { zip, dest } => {
@@ -769,7 +814,8 @@ impl App {
                         }
                     };
                     let trashed: Vec<PathBuf> = paths.iter().filter(|p| p.symlink_metadata().is_err()).cloned().collect();
-                    (OpDone { msg, refresh, trashed, select: None }, None)
+                    let undo = (!trashed.is_empty()).then(|| UndoRec::Trashed(trashed.clone()));
+                    (OpDone { msg, refresh, trashed, select: None }, undo)
                 }
                 JobKind::Restore { items } => {
                     let bin = crate::recyclebin::bin();
@@ -855,8 +901,8 @@ impl App {
             self.job = None;
             self.conflict = None;
             self.admin_ask = None;
-            if undo.is_some() {
-                self.undo = undo;
+            if let Some(u) = undo {
+                self.set_undo(u);
             }
             self.apply_done(done, ctx);
             if !self.jobs.is_empty() {
@@ -899,32 +945,215 @@ impl App {
         self.run_undo(rec, ctx);
     }
 
-    fn run_undo(&mut self, rec: UndoRec, ctx: &egui::Context) {
-        let mut dirs: Vec<PathBuf> = vec![];
-        let mut add = |p: &std::path::Path| {
-            if let Some(d) = p.parent() {
-                if !dirs.iter().any(|x| x == d) {
-                    dirs.push(d.to_path_buf());
-                }
-            }
+    fn set_undo(&mut self, rec: UndoRec) {
+        self.undo = Some(rec);
+        self.redo = None;
+    }
+
+    /// 取消復原：把剛剛復原的移動／重新命名再做一次
+    fn do_redo(&mut self, ctx: &egui::Context) {
+        let Some(rec) = self.redo.clone() else {
+            self.status = "沒有可以取消復原的動作".into();
+            return;
         };
-        match &rec {
-            UndoRec::Moved(v) => v.iter().for_each(|(a, b)| {
-                add(a);
-                add(b);
-            }),
-            UndoRec::Renamed { from, .. } => add(from),
-            UndoRec::NewFolder(p) => add(p),
+        let Some(inv) = rec.inverse() else { return };
+        self.log_actions.push(format!("redo {}", rec.describe()));
+        let dirs = undo_dirs(&rec);
+        match fastfm_core::undo::undo(&inv) {
+            Ok(_) => {
+                self.status = format!("已取消復原：{}", rec.describe());
+                self.redo = None;
+                self.undo = Some(rec);
+            }
+            Err(e) => self.status = format!("無法取消復原：{}", e),
         }
+        self.refresh_dirs(&dirs, ctx);
+    }
+
+    fn run_undo(&mut self, rec: UndoRec, ctx: &egui::Context) {
+        if let UndoRec::Trashed(paths) = &rec {
+            // 從資源回收筒找回這些項目（同名衝突照一般還原流程詢問）
+            let items = match crate::recyclebin::bin().list() {
+                Ok(v) => fastfm_core::undo::match_bin(&v, paths),
+                Err(e) => {
+                    self.status = format!("無法讀取資源回收筒：{}", e);
+                    return;
+                }
+            };
+            if items.is_empty() {
+                self.status = "資源回收筒裡找不到剛刪除的項目".into();
+                self.undo = None;
+                return;
+            }
+            self.log_actions.push(format!("undo {}", rec.describe()));
+            self.undo = None;
+            self.enqueue(JobKind::Restore { items }, ctx);
+            return;
+        }
+        let dirs = undo_dirs(&rec);
         self.log_actions.push(format!("undo {}", rec.describe()));
         match fastfm_core::undo::undo(&rec) {
             Ok(m) => {
                 self.status = m;
                 self.undo = None;
+                self.redo = rec.inverse().map(|_| rec.clone());
             }
             Err(e) => self.status = format!("無法復原：{}", e),
         }
         self.refresh_dirs(&dirs, ctx);
+    }
+
+    /// 新增 ▸ 檔案：建立後選取並進入改名；權限不足走提權流程（先在暫存建好再以系統管理員身分複製過去）
+    fn new_file(&mut self, pi: usize, item: fastfm_core::shellnew::NewItem, ctx: &egui::Context) {
+        let Some(d) = self.current_dir_of(pi) else {
+            self.status = "請先進入一個資料夾".into();
+            return;
+        };
+        let tdirs = crate::shellx::template_dirs();
+        match fastfm_core::shellnew::create(&d, &item, &tdirs) {
+            Ok((p, fallback)) => {
+                let len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                self.set_undo(UndoRec::NewFile { path: p.clone(), len });
+                let t = self.panes[pi].tab_mut();
+                t.pending_select = p.file_name().map(|x| x.to_string_lossy().into_owned());
+                t.pending_rename = true;
+                t.reload(ctx);
+                self.log_actions.push(format!("newfile {}", item.ext));
+                if fallback {
+                    self.status = format!("找不到「{}」的範本，已建立空檔案（程式開啟時會當成新文件）", item.name);
+                }
+            }
+            Err(e) if is_denied_msg(&e) => {
+                let tmp = std::env::temp_dir().join(format!("fastfm-new-{}", std::process::id()));
+                let _ = std::fs::create_dir_all(&tmp);
+                match fastfm_core::shellnew::create(&tmp, &item, &tdirs) {
+                    Ok((src, _)) => {
+                        let dst = fsops::unique_target(&d, src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().as_str());
+                        self.ask_admin_direct(vec![ElevOp::Copy { src, dst, merge: false }]);
+                    }
+                    Err(e) => self.status = e,
+                }
+            }
+            Err(e) => self.status = format!("無法新增「{}」：{}", item.name, e),
+        }
+    }
+
+    /// 為 srcs 在 dest 建立「名稱 - 捷徑.lnk」
+    fn make_shortcuts(&mut self, pi: usize, srcs: Vec<PathBuf>, dest: PathBuf, ctx: &egui::Context) {
+        let mut made: Vec<PathBuf> = vec![];
+        let mut denied: Vec<ElevOp> = vec![];
+        let mut errs: Vec<String> = vec![];
+        for s in &srcs {
+            let lnk = crate::shellx::shortcut_path_for(&dest, s);
+            match crate::shellx::create_shortcut(&lnk, s) {
+                Ok(()) => made.push(lnk),
+                Err(e) if is_denied_msg(&e) || e.contains("0x80070005") => {
+                    let tmp = std::env::temp_dir().join(format!("fastfm-lnk-{}", std::process::id()));
+                    let _ = std::fs::create_dir_all(&tmp);
+                    let t = tmp.join(lnk.file_name().unwrap_or_default());
+                    let _ = std::fs::remove_file(&t);
+                    match crate::shellx::create_shortcut(&t, s) {
+                        Ok(()) => denied.push(ElevOp::Copy { src: t, dst: lnk, merge: false }),
+                        Err(e) => errs.push(e),
+                    }
+                }
+                Err(e) => errs.push(e),
+            }
+        }
+        self.log_actions.push(format!("shortcut {}", made.len()));
+        if !made.is_empty() {
+            self.set_undo(UndoRec::Copied(made.clone()));
+            let t = self.panes[pi].tab_mut();
+            if t.path == dest {
+                t.pending_select = made.last().and_then(|p| p.file_name()).map(|x| x.to_string_lossy().into_owned());
+                if made.len() == 1 {
+                    t.pending_rename = true;
+                }
+            }
+        }
+        self.status = match (made.len(), errs.first()) {
+            (n, None) if n > 0 => format!("已建立 {} 個捷徑", n),
+            (n, Some(e)) => format!("已建立 {} 個捷徑，{} 個失敗：{}", n, errs.len(), e),
+            _ => String::new(),
+        };
+        self.refresh_dirs(&[dest], ctx);
+        if !denied.is_empty() {
+            self.ask_admin_direct(denied);
+        }
+    }
+
+    fn shortcut_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dlg) = &mut self.shortcut_dlg else { return };
+        let mut close = false;
+        let mut create = false;
+        egui::Window::new(format!("{}  建立捷徑", ph::ARROW_BEND_UP_RIGHT)).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).order(egui::Order::Foreground).show(ctx, |ui| {
+            ui.set_min_width(440.0);
+            ui.label("要為哪個項目建立捷徑？輸入檔案、資料夾的路徑或網址：");
+            let r = ui.add(egui::TextEdit::singleline(&mut dlg.target).desired_width(440.0).hint_text("例如 D:\\資料\\報告.docx 或 https://…"));
+            if !dlg.focused {
+                dlg.focused = true;
+                r.request_focus();
+            }
+            crate::testhook::rec(|| "shortcut.target".into(), r.rect);
+            ui.add_space(4.0);
+            ui.label("捷徑名稱（留空＝自動）：");
+            let r = ui.add(egui::TextEdit::singleline(&mut dlg.name).desired_width(440.0));
+            crate::testhook::rec(|| "shortcut.name".into(), r.rect);
+            ui.label(egui::RichText::new(format!("建立在：{}", dlg.dir.display())).weak().small());
+            if let Some(e) = &dlg.err {
+                ui.colored_label(Color32::from_rgb(210, 60, 50), e);
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let b = ui.button("建立");
+                crate::testhook::rec(|| "shortcut.ok".into(), b.rect);
+                if b.clicked() || (ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                    create = true;
+                }
+                if ui.button("取消").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close = true;
+                }
+            });
+        });
+        if create {
+            let target = dlg.target.trim().trim_matches('"').to_string();
+            let url = crate::shellx::is_url(&target);
+            let name = dlg.name.trim().to_string();
+            let dir = dlg.dir.clone();
+            let pi = dlg.pi;
+            let file = if url {
+                let base = if name.is_empty() { target.split("//").nth(1).unwrap_or("網址").split('/').next().unwrap_or("網址").to_string() } else { name.clone() };
+                Ok(fsops::unique_target(&dir, &format!("{}.url", base.trim_end_matches(".url"))))
+            } else if target.is_empty() || std::fs::symlink_metadata(&target).is_err() {
+                Err("找不到這個項目，請確認路徑".to_string())
+            } else if name.is_empty() {
+                Ok(crate::shellx::shortcut_path_for(&dir, std::path::Path::new(&target)))
+            } else {
+                Ok(fsops::unique_target(&dir, &format!("{}.lnk", name.trim_end_matches(".lnk"))))
+            };
+            let r = file.and_then(|f| {
+                let res = if url { crate::shellx::create_url_shortcut(&f, &target) } else { crate::shellx::create_shortcut(&f, std::path::Path::new(&target)) };
+                res.map(|_| f)
+            });
+            match r {
+                Ok(f) => {
+                    self.shortcut_dlg = None;
+                    self.set_undo(UndoRec::Copied(vec![f.clone()]));
+                    self.log_actions.push("newshortcut".into());
+                    let t = self.panes[pi].tab_mut();
+                    t.pending_select = f.file_name().map(|x| x.to_string_lossy().into_owned());
+                    self.refresh_dirs(&[dir], ctx);
+                    self.status = format!("已建立捷徑「{}」", f.file_name().map(|x| x.to_string_lossy()).unwrap_or_default());
+                }
+                Err(e) => {
+                    if let Some(d) = &mut self.shortcut_dlg {
+                        d.err = Some(e);
+                    }
+                }
+            }
+        } else if close {
+            self.shortcut_dlg = None;
+        }
     }
 
     fn paste(&mut self, pi: usize, ctx: &egui::Context) {
@@ -1053,12 +1282,14 @@ impl App {
                 a,
                 Action::Cut | Action::Copy | Action::Paste | Action::Rename | Action::RenameCommit(..) | Action::BatchRename | Action::NewFolder | Action::Compress
                     | Action::Drop { .. } | Action::OpenWith(..) | Action::Extract { .. } | Action::ShellMenu | Action::Properties
+                    | Action::NewItem(..) | Action::NewShortcut | Action::PasteShortcut | Action::CreateShortcut | Action::OpenWithApp(..) | Action::SendTo(..) | Action::Share
+                    | Action::OpenTerminal(..)
             )
         {
             self.status = "資源回收筒裡的項目請先「還原」再操作".into();
             return;
         }
-        if root && matches!(a, Action::Cut | Action::Trash | Action::Rename | Action::RenameCommit(..) | Action::BatchRename | Action::Compress | Action::Paste | Action::NewFolder) {
+        if root && matches!(a, Action::Cut | Action::Trash | Action::Rename | Action::RenameCommit(..) | Action::BatchRename | Action::Compress | Action::Paste | Action::NewFolder | Action::NewItem(..) | Action::NewShortcut | Action::PasteShortcut | Action::CreateShortcut) {
             self.status = "「本機」頁不能這樣操作".into();
             return;
         }
@@ -1066,7 +1297,13 @@ impl App {
             return;
         }
         let in_zip = self.panes[pi].tab().in_zip;
-        if in_zip && matches!(a, Action::Cut | Action::Paste | Action::Trash | Action::Rename | Action::RenameCommit(..) | Action::BatchRename | Action::NewFolder | Action::Compress | Action::Drop { .. }) {
+        if in_zip
+            && matches!(
+                a,
+                Action::Cut | Action::Paste | Action::Trash | Action::Rename | Action::RenameCommit(..) | Action::BatchRename | Action::NewFolder | Action::Compress | Action::Drop { .. }
+                    | Action::NewItem(..) | Action::NewShortcut | Action::PasteShortcut | Action::CreateShortcut | Action::OpenWithApp(..) | Action::SendTo(..) | Action::Share | Action::OpenTerminal(..)
+            )
+        {
             self.status = "壓縮檔內只能瀏覽、預覽與開啟；要修改請先解壓縮".into();
             return;
         }
@@ -1172,7 +1409,7 @@ impl App {
             }
             Action::RenameCommit(p, new) => match fsops::rename_one(&p, &new) {
                 Ok(np) => {
-                    self.undo = Some(UndoRec::Renamed { from: p.clone(), to: np.clone() });
+                    self.set_undo(UndoRec::Renamed { from: p.clone(), to: np.clone() });
                     let dir = np.parent().map(|p| p.to_path_buf()).unwrap_or_default();
                     for pane in &mut self.panes {
                         let t = pane.tab_mut();
@@ -1200,7 +1437,7 @@ impl App {
                 if let Some(d) = self.current_dir_of(pi) {
                     match fsops::new_folder(&d) {
                         Ok(p) => {
-                            self.undo = Some(UndoRec::NewFolder(p.clone()));
+                            self.set_undo(UndoRec::NewFolder(p.clone()));
                             let t = self.panes[pi].tab_mut();
                             t.pending_select = p.file_name().map(|x| x.to_string_lossy().into_owned());
                             t.pending_rename = true;
@@ -1217,8 +1454,103 @@ impl App {
                     self.status = "請先進入一個資料夾".into();
                 }
             }
+            Action::NewItem(item) => self.new_file(pi, item, ctx),
+            Action::NewShortcut => match self.current_dir_of(pi) {
+                Some(dir) => {
+                    let target = self.clip.as_ref().and_then(|c| c.0.first()).map(|p| p.display().to_string()).unwrap_or_default();
+                    self.shortcut_dlg = Some(ShortcutDlg { pi, dir, target, name: String::new(), err: None, focused: false });
+                }
+                None => self.status = "請先進入一個資料夾".into(),
+            },
+            Action::PasteShortcut => {
+                let Some(dest) = self.current_dir_of(pi) else {
+                    self.status = "請先進入要貼上的資料夾".into();
+                    return;
+                };
+                let srcs = platform::get_clipboard_files().or_else(|| self.clip.clone()).map(|c| c.0).unwrap_or_default();
+                if srcs.is_empty() {
+                    self.status = "剪貼簿是空的（先複製檔案或資料夾）".into();
+                    return;
+                }
+                self.make_shortcuts(pi, srcs, dest, ctx);
+            }
+            Action::CreateShortcut => {
+                let sel = self.panes[pi].tab().selected_paths();
+                if let Some(dest) = self.current_dir_of(pi) {
+                    if !sel.is_empty() {
+                        self.make_shortcuts(pi, sel, dest, ctx);
+                    }
+                }
+            }
+            Action::OpenTerminal(p) => {
+                let dir = p.filter(|d| d.is_dir()).or_else(|| self.current_dir_of(pi));
+                match dir {
+                    Some(d) if cfg!(test) => self.log_actions.push(format!("terminal {}", d.display())),
+                    Some(d) => {
+                        self.status = match crate::shellx::open_terminal(&d) {
+                            Ok(m) | Err(m) => m,
+                        }
+                    }
+                    None => self.status = "請先進入一個資料夾".into(),
+                }
+            }
+            Action::OpenWithApp(name) => {
+                let t = self.panes[pi].tab().selected_paths();
+                if t.is_empty() {
+                    return;
+                }
+                self.log_actions.push(format!("openwith {}", name));
+                if cfg!(test) {
+                    return;
+                }
+                let rx = crate::shellx::open_with_handler(t, name);
+                self.start_op("開啟中…".into(), ctx, move || {
+                    let msg = match rx.recv() {
+                        Ok(Ok(())) => String::new(),
+                        Ok(Err(e)) => format!("無法開啟：{}", e),
+                        Err(_) => String::new(),
+                    };
+                    OpDone { msg, refresh: vec![], trashed: vec![], select: None }
+                });
+            }
+            Action::SendTo(target) => {
+                let t = self.panes[pi].tab().selected_paths();
+                if t.is_empty() {
+                    return;
+                }
+                self.log_actions.push(format!("sendto {}", target.display()));
+                if cfg!(test) {
+                    return;
+                }
+                let name = target.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let refresh = self.current_dir_of(pi).into_iter().collect::<Vec<_>>();
+                let rx = crate::shellx::send_to(t, target);
+                self.start_op(format!("傳送到「{}」…", name), ctx, move || {
+                    let msg = match rx.recv() {
+                        Ok(Ok(())) => format!("已傳送到「{}」", name),
+                        Ok(Err(e)) => format!("無法傳送到「{}」：{}", name, e),
+                        Err(_) => String::new(),
+                    };
+                    OpDone { msg, refresh, trashed: vec![], select: None }
+                });
+            }
+            Action::Share => {
+                let t = self.targets(pi);
+                self.log_actions.push("share".into());
+                if !cfg!(test) {
+                    if let Err(e) = crate::shellx::share(&t) {
+                        self.status = format!("無法分享：{}", e);
+                    }
+                }
+            }
+            Action::SelectAll => {
+                self.active = pi;
+                self.panes[pi].tab_mut().select_all();
+            }
+            Action::Undo => self.do_undo(ctx),
+            Action::Redo => self.do_redo(ctx),
             Action::CopyPath => {
-                let txt: Vec<String> = self.targets(pi).iter().map(|p| p.display().to_string()).collect();
+                let txt: Vec<String> = self.targets(pi).iter().map(|p| format!("\"{}\"", p.display())).collect();
                 if !txt.is_empty() {
                     ctx.copy_text(txt.join("\r\n"));
                     self.status = "已複製路徑".into();
@@ -1420,6 +1752,8 @@ impl App {
                 }
             }
             Cmd::Undo => self.do_undo(ctx),
+            Cmd::Redo => self.do_redo(ctx),
+            Cmd::CopyPath => actions.push((pi, Action::CopyPath)),
             Cmd::ToggleHidden => self.s.show_hidden = !self.s.show_hidden,
             Cmd::ToggleExt => self.s.show_ext = !self.s.show_ext,
         }
@@ -2294,7 +2628,9 @@ impl App {
         let inner = body.shrink2(Vec2::new(4.0, 4.0));
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("body", pi)).max_rect(inner).layout(egui::Layout::top_down(egui::Align::LEFT)));
         child.set_clip_rect(inner.intersect(ui.clip_rect()));
-        let mut lc = ListCtx { pane_id: pi, active: is_active, tz: self.tz, thumbs: &mut self.thumbs, props: &mut self.props };
+        let undo_txt = self.undo.as_ref().map(|u| format!("「{}」", u.describe()));
+        let redo_txt = self.redo.as_ref().map(|u| format!("「{}」", u.describe()));
+        let mut lc = ListCtx { undo: undo_txt, redo: redo_txt, pane_id: pi, active: is_active, tz: self.tz, thumbs: &mut self.thumbs, props: &mut self.props };
         self.panes[pi].tab_mut().list_ui(&mut child, &mut self.s, &mut lc, &mut acts);
         ui.painter().rect_stroke(body, 8.0, stroke, egui::StrokeKind::Inside);
         let _ = full;
@@ -2326,6 +2662,29 @@ impl App {
                         actions.push((pi, Action::NewFolder));
                         ui.close_menu();
                     }
+                    // 跟空白處右鍵「新增 ▸」同一份清單（背景載入的快取）
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    let items = crate::shellx::new_items();
+                    for it in items.iter().flat_map(|v| v.iter()).filter(|i| i.kind != fastfm_core::shellnew::NewKind::Folder) {
+                        let tex = self.thumbs.icon(ui.ctx(), crate::winshell::IconKey::Ext(it.ext.trim_start_matches('.').to_string()), crate::winshell::ICON_SMALL).map(|t| t.id());
+                        let b = match tex {
+                            Some(id) => egui::Button::image_and_text(egui::Image::new((id, Vec2::splat(16.0))), it.name.as_str()),
+                            None => egui::Button::new(format!("{}  {}", if it.kind == fastfm_core::shellnew::NewKind::Shortcut { ph::ARROW_BEND_UP_RIGHT } else { ph::FILE_PLUS }, it.name)),
+                        };
+                        let r = ui.add_enabled(in_dir, b);
+                        rec(|| format!("cmd.new.{}", it.name), r.rect);
+                        if r.clicked() {
+                            actions.push((pi, if it.kind == fastfm_core::shellnew::NewKind::Shortcut { Action::NewShortcut } else { Action::NewItem(it.clone()) }));
+                            ui.close_menu();
+                        }
+                        if it.kind == fastfm_core::shellnew::NewKind::Shortcut {
+                            ui.separator();
+                        }
+                    }
+                    if items.is_none() {
+                        ui.label(egui::RichText::new("載入中…").weak());
+                    }
+                    ui.separator();
                     if ui.add(egui::Button::new(format!("{}  分頁", ph::PLUS)).shortcut_text(self.s.shortcut_text(Cmd::NewTab))).clicked() {
                         let p = self.panes[pi].tab().path.clone();
                         actions.push((pi, Action::OpenInNewTab(p)));
@@ -2809,6 +3168,7 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
+        self.shortcut_dialog(ctx);
         self.conflict_dialog(ctx);
         self.admin_dialog(ctx);
         if let Some(c) = &self.confirm {
@@ -2825,7 +3185,7 @@ impl App {
                 }
                 Confirm::Rename => ("套用批次改名", "確定要套用預覽中的改名嗎？之後可按「復原上一次」還原。".to_string()),
                 Confirm::Reset => ("重設設定", "要把外觀、版面、欄位、快捷鍵與釘選全部還原成預設值嗎？".to_string()),
-                Confirm::Undo(r) => ("復原", format!("要復原「{}」嗎？\n空的新資料夾會被移到資源回收筒（可還原）。", r.describe())),
+                Confirm::Undo(r) => ("復原", format!("要復原「{}」嗎？\n新增或複製出來的項目會被移到資源回收筒（可還原）。", r.describe())),
                 Confirm::Purge { items, stage: 0 } => {
                     let mut b = format!("確定要永久刪除資源回收筒中的 {} 個項目嗎？\n永久刪除後無法還原。\n\n", items.len());
                     for it in items.iter().take(8) {

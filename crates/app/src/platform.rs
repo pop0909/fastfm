@@ -8,7 +8,7 @@ pub struct Thumb {
 }
 
 #[cfg(windows)]
-mod imp {
+pub(crate) mod imp {
     use super::Thumb;
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
@@ -23,7 +23,7 @@ mod imp {
     use windows::Win32::UI::Shell::*;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    fn wide(p: &Path) -> Vec<u16> {
+    pub(crate) fn wide(p: &Path) -> Vec<u16> {
         p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
     }
 
@@ -201,7 +201,7 @@ mod imp {
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, GetCursorPos, TrackPopupMenuEx, TPM_RETURNCMD, TPM_RIGHTBUTTON};
 
-    fn hwnd() -> HWND {
+    pub(crate) fn hwnd() -> HWND {
         HWND(super::HWND_VAL.load(std::sync::atomic::Ordering::Relaxed) as *mut c_void)
     }
 
@@ -220,7 +220,7 @@ mod imp {
         }
     }
 
-    unsafe fn item_array(paths: &[PathBuf]) -> Option<(IShellItemArray, Vec<*mut ITEMIDLIST>)> {
+    pub(crate) unsafe fn item_array(paths: &[PathBuf]) -> Option<(IShellItemArray, Vec<*mut ITEMIDLIST>)> {
         let mut pidls: Vec<*mut ITEMIDLIST> = Vec::new();
         for p in paths {
             let w = wide(p);
@@ -243,7 +243,7 @@ mod imp {
             }
         }
     }
-    unsafe fn free_pidls(v: Vec<*mut ITEMIDLIST>) {
+    pub(crate) unsafe fn free_pidls(v: Vec<*mut ITEMIDLIST>) {
         for p in v {
             CoTaskMemFree(Some(p as *const c_void));
         }

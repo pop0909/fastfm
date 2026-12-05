@@ -16,6 +16,7 @@ pub mod group;
 pub mod unc;
 pub mod recycle;
 pub mod rbin;
+pub mod shellnew;
 pub mod defaultfm;
 pub mod walk;
 pub mod elevate;

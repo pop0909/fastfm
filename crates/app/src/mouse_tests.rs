@@ -280,7 +280,7 @@ fn right_click_menu_rename_inline() {
     h.rclick("p0.item.file11.txt");
     assert_eq!(h.selected_names(0), vec!["file11.txt"], "右鍵應選取該項目");
     // 選單出現，並包含要求的項目
-    for m in ["開啟", "開啟檔案…", "剪下", "複製", "貼上", "重新命名", "刪除（資源回收筒）", "複製路徑", "在檔案總管中顯示", "內容", "顯示更多選項"] {
+    for m in ["開啟", "開啟檔案的方式", "剪下", "複製", "重新命名", "分享", "刪除（資源回收筒）", "壓縮成 ZIP 檔", "複製為路徑", "建立捷徑", "傳送到", "在檔案總管中顯示", "內容", "顯示更多選項"] {
         assert!(testhook::get(&format!("menu.{}", m)).is_some(), "右鍵選單缺少「{}」", m);
     }
     h.click("menu.重新命名");
@@ -314,8 +314,10 @@ fn background_right_click_new_folder() {
     let d = data();
     let mut h = H::new(d.path(), d.path());
     let bg = h.rect("p0.bg");
+    h.wait_until(|_| crate::shellx::new_items().is_some());
     h.click_at(Pos2::new(bg.center().x, bg.bottom() - 10.0), PointerButton::Secondary);
-    h.click("menu.bg.新增資料夾");
+    h.click("menu.bg.新增");
+    h.click("menu.bg.新增.資料夾");
     h.settle();
     let made = std::fs::read_dir(d.path()).unwrap().filter_map(|e| e.ok()).any(|e| e.file_name().to_string_lossy().starts_with("新資料夾"));
     assert!(made, "空白處右鍵 → 新增資料夾 失敗");
@@ -885,7 +887,7 @@ fn zip_browse_preview_extract_and_compress() {
     h.settle();
     assert_eq!(h.tab(0).path, d.path());
     h.rclick("p0.item.pack.zip");
-    h.click("menu.解壓縮到「pack」");
+    h.click("menu.解壓縮全部到「pack」");
     h.settle();
     assert_eq!(std::fs::read_to_string(d.path().join("pack").join("說明.txt")).unwrap(), "壓縮檔內的說明");
     assert!(d.path().join("pack").join("內層").join("a.rs").exists());
@@ -895,7 +897,7 @@ fn zip_browse_preview_extract_and_compress() {
     h.click("p0.item.file02.txt");
     h.mods = Modifiers::NONE;
     h.rclick("p0.item.file02.txt");
-    h.click("menu.壓縮成 zip");
+    h.click("menu.壓縮成 ZIP 檔");
     h.settle();
     let made = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".zip") && n != "pack.zip").collect::<Vec<_>>();
     assert_eq!(made.len(), 1, "{:?}", made);
@@ -1715,7 +1717,7 @@ fn admin_prompt_rename_new_folder_trash_and_run_as_admin_menu() {
     testhook::clear();
     h.frame(vec![]);
     h.rclick("p0.item.舊設定.ini");
-    assert!(testhook::get("menu.開啟檔案…").is_some());
+    assert!(testhook::get("menu.開啟檔案的方式").is_some());
     assert!(testhook::get("menu.以系統管理員身分執行").is_none(), "一般檔案不顯示");
     h.key(Key::Escape);
     // 重新命名被拒 → 詢問（單一動作沒有「對所有項目套用」）→ 繼續
@@ -2006,4 +2008,145 @@ fn forwarded_open_request_opens_new_window_with_selection() {
     assert_eq!(h.app.wins.len(), 2);
     assert_eq!(h.app.wins[1].panes[0].tabs[0].path, std::path::PathBuf::new());
     let _ = target;
+}
+
+
+fn bg_menu(h: &mut H) {
+    h.wait_until(|_| crate::shellx::new_items().is_some());
+    let bg = h.rect("p0.bg");
+    h.click_at(Pos2::new(bg.center().x, bg.bottom() - 10.0), PointerButton::Secondary);
+}
+
+#[test]
+fn bg_new_submenu_creates_text_and_zip_with_unique_names() {
+    let d = data();
+    let mut h = H::new(d.path(), d.path());
+    bg_menu(&mut h);
+    h.click("menu.bg.新增");
+    // 資料夾、捷徑排最前
+    let f = h.rect("menu.bg.新增.資料夾");
+    let l = h.rect("menu.bg.新增.捷徑");
+    let t = h.rect("menu.bg.新增.文字文件");
+    assert!(f.top() < l.top() && l.top() < t.top(), "順序：資料夾、捷徑、其他");
+    h.click("menu.bg.新增.文字文件");
+    h.settle();
+    assert!(d.path().join("新增文字文件.txt").is_file());
+    assert!(h.tab(0).renaming.is_some(), "新檔案建立後應直接進入改名");
+    assert!(matches!(h.app.undo, Some(fastfm_core::undo::UndoRec::NewFile { .. })));
+    h.key(Key::Escape);
+    bg_menu(&mut h);
+    h.click("menu.bg.新增");
+    h.click("menu.bg.新增.文字文件");
+    h.settle();
+    assert!(d.path().join("新增文字文件 (2).txt").is_file(), "同名要加 (2)");
+    h.key(Key::Escape);
+    bg_menu(&mut h);
+    h.click("menu.bg.新增");
+    h.click("menu.bg.新增.壓縮的 (zipped) 資料夾");
+    h.settle();
+    let z = d.path().join("新增壓縮的 (zipped) 資料夾.zip");
+    assert!(fastfm_core::archive::ZipIndex::open(&z).is_ok(), "空 zip 要能開");
+    h.key(Key::Escape);
+    // 復原出現在空白處選單，且需要確認
+    bg_menu(&mut h);
+    let undo = testhook::all_names().into_iter().find(|n| n.starts_with("menu.bg.復原")).expect("選單要有復原");
+    h.click(&undo);
+    assert!(matches!(h.app.confirm, Some(Confirm::Undo(_))));
+    h.click("confirm.no");
+    assert!(z.exists());
+}
+
+#[test]
+fn shortcuts_paste_create_and_dialog() {
+    let d = data();
+    let mut h = H::new(d.path(), d.path());
+    h.click("p0.item.file03.txt");
+    h.keym(CTRL, Key::C);
+    bg_menu(&mut h);
+    h.click("menu.bg.貼上捷徑");
+    h.settle();
+    let l = d.path().join("file03.txt - 捷徑.lnk");
+    assert!(l.symlink_metadata().is_ok(), "貼上捷徑：{}", h.app.status);
+    assert_eq!(crate::shellx::shortcut_target(&l).as_deref(), Some(d.path().join("file03.txt").as_path()));
+    h.key(Key::Escape);
+    // 項目右鍵 → 建立捷徑
+    h.rclick("p0.item.aaa_dir");
+    h.click("menu.建立捷徑");
+    h.settle();
+    assert!(d.path().join("aaa_dir - 捷徑.lnk").symlink_metadata().is_ok());
+    h.key(Key::Escape);
+    // 新增 ▸ 捷徑 → 對話框
+    bg_menu(&mut h);
+    h.click("menu.bg.新增");
+    h.click("menu.bg.新增.捷徑");
+    assert!(h.app.shortcut_dlg.is_some());
+    h.app.shortcut_dlg.as_mut().unwrap().target = d.path().join("nope").display().to_string();
+    h.click("shortcut.ok");
+    assert!(h.app.shortcut_dlg.as_ref().unwrap().err.is_some(), "目標不存在要提示");
+    h.app.shortcut_dlg.as_mut().unwrap().target = "https://example.com/x".into();
+    h.click("shortcut.ok");
+    h.settle();
+    assert!(h.app.shortcut_dlg.is_none());
+    assert!(d.path().join("example.com.url").is_file());
+}
+
+#[test]
+fn redo_rename_and_undo_copy_and_select_all_terminal() {
+    let d = data();
+    let mut h = H::new(d.path(), d.path());
+    h.click("p0.item.file05.txt");
+    h.key(Key::F2);
+    h.keym(CTRL, Key::A);
+    h.typ("改名.txt");
+    h.key(Key::Enter);
+    h.settle();
+    h.keym(CTRL, Key::Z);
+    h.settle();
+    assert!(d.path().join("file05.txt").exists());
+    assert!(h.app.redo.is_some());
+    h.keym(CTRL, Key::Y);
+    h.settle();
+    assert!(d.path().join("改名.txt").exists() && !d.path().join("file05.txt").exists(), "Ctrl+Y 取消復原");
+    assert!(h.app.undo.is_some() && h.app.redo.is_none());
+    // 複製貼上 → 復原紀錄是 Copied
+    h.click("p0.item.file06.txt");
+    h.keym(CTRL, Key::C);
+    h.click("p0.item.aaa_dir");
+    h.key(Key::Enter);
+    h.settle();
+    h.keym(CTRL, Key::V);
+    h.settle();
+    assert!(d.path().join("aaa_dir").join("file06.txt").exists());
+    assert!(matches!(&h.app.undo, Some(fastfm_core::undo::UndoRec::Copied(v)) if v.len() == 1));
+    h.keym(CTRL, Key::Z);
+    assert!(matches!(h.app.confirm, Some(Confirm::Undo(_))), "復原複製要確認");
+    h.click("confirm.no");
+    // 全選、在終端機中開啟
+    bg_menu(&mut h);
+    h.click("menu.bg.全選");
+    assert_eq!(h.app.panes[0].tab().selected.len(), 2);
+    bg_menu(&mut h);
+    h.click("menu.bg.在終端機中開啟");
+    assert!(h.app.log_actions.iter().any(|a| a.starts_with("terminal ")));
+}
+
+#[test]
+fn file_menu_icon_row_order_and_submenus() {
+    let d = data();
+    let mut h = H::new(d.path(), d.path());
+    h.rclick("p0.item.file07.txt");
+    let row: Vec<Rect> = ["剪下", "複製", "重新命名", "分享", "刪除（資源回收筒）"].iter().map(|n| h.rect(&format!("menu.{}", n))).collect();
+    for w in row.windows(2) {
+        assert!((w[0].center().y - w[1].center().y).abs() < 1.0 && w[0].left() < w[1].left(), "圖示列要橫排");
+    }
+    assert!(row[0].bottom() < h.rect("menu.開啟").top(), "圖示列在最上面");
+    h.click("menu.開啟檔案的方式");
+    h.wait_until(|_| testhook::get("menu.選擇其他應用程式").is_some());
+    h.click("menu.選擇其他應用程式");
+    h.key(Key::Escape);
+    testhook::clear();
+    h.frame(vec![]);
+    h.rclick("p0.item.aaa_dir");
+    assert!(testhook::get("menu.在終端機中開啟").is_some(), "資料夾要有在終端機中開啟");
+    assert!(testhook::get("menu.開啟檔案的方式").is_none());
 }

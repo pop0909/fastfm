@@ -43,7 +43,7 @@ pub fn run(dir: &Path) -> i32 {
     let only = std::env::var("FASTFM_SELFTEST_ONLY").unwrap_or_default();
     let want = |k: &str| only.is_empty() || only.split(',').any(|x| x == k);
     type Sec = fn(&mut Rep, &Path, &Path);
-    let secs: [(&str, &str, Sec); 7] = [
+    let secs: [(&str, &str, Sec); 8] = [
         ("bin", "1. 資源回收筒", t_bin),
         ("preview", "2. 預覽", t_preview),
         ("menu", "3. 原生右鍵選單（只列舉）", t_menu),
@@ -51,6 +51,7 @@ pub fn run(dir: &Path) -> i32 {
         ("ops", "5. 檔案操作", t_ops),
         ("args", "6. 預設檔案管理器：命令列位置解析（只解析，不轉交、不碰登錄檔）", t_args),
         ("ipc", "7. 單一實例具名管道（測試專用管道名稱）", t_ipc),
+        ("shellnew", "8. 新增▸／捷徑／ZIP／開啟檔案的方式／傳送到（開啟方式與傳送到只列舉、不執行）", t_shellnew),
     ];
     for (k, title, f) in secs {
         if !want(k) {
@@ -645,4 +646,97 @@ fn t_ipc(r: &mut Rep, dir: &Path, _work: &Path) {
 pub fn forward_once(name: &str, path: &Path) -> i32 {
     let req = crate::ipc::OpenReq { left: Some(path.to_path_buf()), select: None, note: None };
     if crate::ipc::forward(name, &req) == crate::ipc::Fwd::Sent { 0 } else { 1 }
+}
+
+// ───────── 8. 新增 ▸ 等右鍵延伸 ─────────
+fn t_shellnew(r: &mut Rep, _dir: &Path, work: &Path) {
+    use fastfm_core::shellnew::NewKind;
+    let t = Instant::now();
+    let (raw, classes) = crate::shellx::raw_shellnew();
+    r.line(&format!("    登錄檔 ShellNew：{} 筆，Classes 快取清單：{} ({})", raw.len(), match &classes { Some(c) => c.join(" "), None => "（沒有，改列舉 HKCR）".into() }, ms(t.elapsed())));
+    for e in &raw {
+        r.line(&format!(
+            "      {}  名稱=「{}」 Null={} FileName={:?} Data={} Command={:?} MenuText={:?} ItemName={:?}",
+            e.ext, e.type_name, e.null_file, e.file_name, e.data.as_ref().map(|d| d.len()).unwrap_or(0), e.command, e.menu_text, e.item_name
+        ));
+    }
+    let t = Instant::now();
+    let items = crate::shellx::load_new_items();
+    r.check(items.len() >= 2 && items[0].kind == NewKind::Folder && items[1].kind == NewKind::Shortcut, &format!("新增 ▸ 共 {} 項，資料夾、捷徑排最前 ({})", items.len(), ms(t.elapsed())));
+    let names: Vec<String> = items.iter().map(|i| i.name.clone()).collect();
+    r.line(&format!("    選單：{}", names.join(" ｜ ")));
+    for want in [".bmp", ".docx", ".pptx", ".py", ".txt", ".xlsx", ".zip"] {
+        let hit = items.iter().find(|i| i.ext == want);
+        r.line(&format!("      {} → {}", want, hit.map(|i| format!("「{}」 檔名「{}{}」", i.name, i.file_base, i.ext)).unwrap_or_else(|| "（沒有）".into())));
+    }
+    // 逐一建立（只在 selftest\work\new 底下）
+    let nd = work.join("new");
+    let _ = std::fs::create_dir_all(&nd);
+    let tdirs = crate::shellx::template_dirs();
+    for it in items.iter().filter(|i| !matches!(i.kind, NewKind::Folder | NewKind::Shortcut)) {
+        let t = Instant::now();
+        match fastfm_core::shellnew::create(&nd, it, &tdirs) {
+            Ok((p, fb)) => {
+                let len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                let kind = match &it.kind {
+                    NewKind::Null => "空檔案".to_string(),
+                    NewKind::Data(d) => format!("Data {}B", d.len()),
+                    NewKind::Template(t) => format!("範本 {}", t),
+                    _ => String::new(),
+                };
+                r.check(p.is_file(), &format!("建立「{}」→ {}（{}，{}B{}) ({})", it.name, p.file_name().unwrap().to_string_lossy(), kind, len, if fb { "，找不到範本改建空檔" } else { "" }, ms(t.elapsed())));
+                if it.ext == ".zip" {
+                    r.check(fastfm_core::archive::ZipIndex::open(&p).is_ok(), "  新的壓縮資料夾能被開啟");
+                }
+            }
+            Err(e) => r.check(false, &format!("建立「{}」：{}", it.name, e)),
+        }
+    }
+    if let Some(txt) = items.iter().find(|i| i.ext == ".txt") {
+        let a = fastfm_core::shellnew::create(&nd, txt, &tdirs).map(|x| x.0);
+        r.check(a.as_ref().map(|p| p.file_name().unwrap().to_string_lossy().contains("(2)")).unwrap_or(false), &format!("同名自動加 (2)：{:?}", a.map(|p| p.file_name().unwrap().to_string_lossy().into_owned())));
+    }
+    // ZIP 壓縮／解壓縮
+    let zsrc = work.join("zipsrc");
+    let _ = std::fs::create_dir_all(zsrc.join("子資料夾"));
+    let _ = std::fs::write(zsrc.join("中文.txt"), "壓縮測試");
+    let _ = std::fs::write(zsrc.join("子資料夾").join("b.bin"), vec![7u8; 100_000]);
+    let zip = work.join("壓縮測試.zip");
+    let ctl = fastfm_core::ops::OpCtl::default();
+    let t = Instant::now();
+    let c = fastfm_core::archive::compress(&[zsrc.clone()], &zip, &ctl);
+    r.check(matches!(c, Ok(true)) && zip.is_file(), &format!("壓縮成 ZIP 檔：{:?} {}B ({})", c, std::fs::metadata(&zip).map(|m| m.len()).unwrap_or(0), ms(t.elapsed())));
+    let out = work.join("解壓縮");
+    let t = Instant::now();
+    let x = fastfm_core::archive::extract_all(&zip, &out, &ctl);
+    let ok = std::fs::read_to_string(out.join("zipsrc").join("中文.txt")).map(|s| s == "壓縮測試").unwrap_or(false) && std::fs::metadata(out.join("zipsrc").join("子資料夾").join("b.bin")).map(|m| m.len() == 100_000).unwrap_or(false);
+    r.check(x.is_ok() && ok, &format!("解壓縮全部：{} 個檔案，內容一致={} ({})", x.as_ref().map(|r| r.files).unwrap_or(0), ok, ms(t.elapsed())));
+    // 捷徑
+    let target = zsrc.join("中文.txt");
+    let lnk = crate::shellx::shortcut_path_for(&nd, &target);
+    let t = Instant::now();
+    let res = crate::shellx::create_shortcut(&lnk, &target);
+    let back = crate::shellx::shortcut_target(&lnk);
+    r.check(res.is_ok() && back.as_deref().map(|b| same_dir(b, &target)).unwrap_or(false), &format!("建立捷徑 {} → {:?} {:?} ({})", lnk.file_name().unwrap().to_string_lossy(), back, res.err(), ms(t.elapsed())));
+    let dl = crate::shellx::shortcut_path_for(&nd, &zsrc);
+    r.check(crate::shellx::create_shortcut(&dl, &zsrc).is_ok() && crate::shellx::shortcut_target(&dl).is_some(), &format!("資料夾捷徑 {}", dl.file_name().unwrap().to_string_lossy()));
+    let u = nd.join("網址.url");
+    r.check(crate::shellx::create_url_shortcut(&u, "https://example.com").is_ok(), "網址捷徑 .url");
+    // 開啟檔案的方式（只列舉）
+    for ext in ["txt", "png", "jpg", "pdf", "docx", "zip"] {
+        let t = Instant::now();
+        let v = crate::shellx::open_with_list_sync(ext);
+        r.line(&format!("    開啟檔案的方式 .{}：{} 個 ({}) {}", ext, v.len(), ms(t.elapsed()), v.iter().map(|h| h.ui.clone()).collect::<Vec<_>>().join("、")));
+    }
+    r.check(!crate::shellx::open_with_list_sync("txt").is_empty(), ".txt 至少有一個建議程式（沒有呼叫 Invoke）");
+    // 傳送到（只列舉）
+    match crate::shellx::sendto_dir() {
+        Some(d) => {
+            let t = Instant::now();
+            let v = crate::shellx::list_sendto(&d);
+            r.check(!v.is_empty(), &format!("傳送到：{} 項 ({}) {}（沒有執行）", v.len(), ms(t.elapsed()), v.iter().map(|s| s.name.clone()).collect::<Vec<_>>().join("、")));
+        }
+        None => r.check(false, "找不到 SendTo 資料夾"),
+    }
+    r.line(&format!("    終端機：{}（沒有啟動）", crate::shellx::find_wt().map(|p| format!("Windows Terminal {}", p.display())).unwrap_or_else(|| "沒有 wt.exe，會用 PowerShell".into())));
 }

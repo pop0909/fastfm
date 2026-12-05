@@ -1,4 +1,5 @@
-//! 復原：最後一次移動、重新命名、新增資料夾。
+//! 復原：最後一次移動、重新命名、新增資料夾／檔案、複製、送資源回收筒。
+//! 移動與重新命名可以「取消復原」（再做一次）。
 //! 新增資料夾的復原只會在資料夾仍是空的時候，把它送到資源回收筒（需由 UI 確認）。
 use std::path::{Path, PathBuf};
 
@@ -8,6 +9,12 @@ pub enum UndoRec {
     Moved(Vec<(PathBuf, PathBuf)>),
     Renamed { from: PathBuf, to: PathBuf },
     NewFolder(PathBuf),
+    /// 新增的檔案與建立時的大小（被修改過就不復原）
+    NewFile { path: PathBuf, len: u64 },
+    /// 複製出來的新項目（復原＝送資源回收筒）
+    Copied(Vec<PathBuf>),
+    /// 送到資源回收筒的項目原路徑（復原＝從回收筒還原，由 app 處理）
+    Trashed(Vec<PathBuf>),
 }
 
 impl UndoRec {
@@ -20,11 +27,24 @@ impl UndoRec {
             UndoRec::NewFolder(p) => {
                 format!("新增資料夾「{}」", p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default())
             }
+            UndoRec::NewFile { path, .. } => {
+                format!("新增「{}」", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default())
+            }
+            UndoRec::Copied(v) => format!("複製 {} 個項目", v.len()),
+            UndoRec::Trashed(v) => format!("刪除 {} 個項目", v.len()),
         }
     }
     /// 復原前是否需要使用者確認（會送資源回收筒）。
     pub fn needs_confirm(&self) -> bool {
-        matches!(self, UndoRec::NewFolder(_))
+        matches!(self, UndoRec::NewFolder(_) | UndoRec::NewFile { .. } | UndoRec::Copied(_))
+    }
+    /// 「取消復原」要做的事：只有移動與重新命名可以再做一次
+    pub fn inverse(&self) -> Option<UndoRec> {
+        match self {
+            UndoRec::Moved(v) => Some(UndoRec::Moved(v.iter().map(|(a, b)| (b.clone(), a.clone())).collect())),
+            UndoRec::Renamed { from, to } => Some(UndoRec::Renamed { from: to.clone(), to: from.clone() }),
+            _ => None,
+        }
     }
 }
 
@@ -76,6 +96,21 @@ pub fn undo(rec: &UndoRec) -> Result<String, String> {
             }
             crate::fsops::trash_many(&[p.clone()]).map(|_| "已把新資料夾送到資源回收筒".into())
         }
+        UndoRec::NewFile { path, len } => {
+            let m = std::fs::metadata(path).map_err(|_| format!("找不到 {}", path.display()))?;
+            if m.len() != *len {
+                return Err("檔案已被修改，不復原（避免誤刪）".into());
+            }
+            crate::fsops::trash_many(&[path.clone()]).map(|_| "已把新檔案送到資源回收筒".into())
+        }
+        UndoRec::Copied(v) => {
+            let live: Vec<PathBuf> = v.iter().filter(|p| p.symlink_metadata().is_ok()).cloned().collect();
+            if live.is_empty() {
+                return Err("複製出來的項目已經不在了".into());
+            }
+            crate::fsops::trash_many(&live).map(|_| format!("已把複製的 {} 個項目送到資源回收筒", live.len()))
+        }
+        UndoRec::Trashed(_) => Err("請從資源回收筒還原".into()),
     }
 }
 
@@ -119,5 +154,71 @@ mod tests {
         assert!(rec.needs_confirm());
         assert!(undo(&rec).is_err());
         assert!(a.join("folder/in.txt").exists());
+    }
+}
+
+/// 「復原刪除」：在回收筒清單裡找出這些原路徑最近一次被刪除的項目
+pub fn match_bin(items: &[crate::recycle::BinItem], paths: &[PathBuf]) -> Vec<crate::recycle::BinItem> {
+    let mut out: Vec<crate::recycle::BinItem> = vec![];
+    for p in paths {
+        let (Some(parent), Some(name)) = (p.parent(), p.file_name()) else { continue };
+        let name = name.to_string_lossy();
+        let best = items
+            .iter()
+            .filter(|it| it.name.eq_ignore_ascii_case(&name) && same_dir(&it.original_parent, parent))
+            .max_by_key(|it| it.deleted);
+        if let Some(b) = best {
+            if !out.iter().any(|o| o.id == b.id) {
+                out.push(b.clone());
+            }
+        }
+    }
+    out
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let n = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase();
+    n(a) == n(b)
+}
+
+#[cfg(test)]
+mod tests2 {
+    use super::*;
+    use crate::recycle::BinItem;
+
+    fn bi(id: &str, parent: &str, name: &str, deleted: i64) -> BinItem {
+        BinItem { id: id.into(), name: name.into(), original_parent: parent.into(), deleted, size: Some(1), is_dir: false }
+    }
+
+    #[test]
+    fn match_bin_picks_latest() {
+        let items = vec![bi("1", "/a", "x.txt", 10), bi("2", "/a/", "X.TXT", 20), bi("3", "/b", "x.txt", 30), bi("4", "/a", "y.txt", 5)];
+        let m = match_bin(&items, &[PathBuf::from("/a/x.txt"), PathBuf::from("/a/y.txt"), PathBuf::from("/a/zz")]);
+        let ids: Vec<_> = m.iter().map(|b| b.id.to_string_lossy().into_owned()).collect();
+        assert_eq!(ids, ["2", "4"]);
+    }
+
+    #[test]
+    fn inverse_and_new_file() {
+        let r = UndoRec::Renamed { from: "/a".into(), to: "/b".into() };
+        assert_eq!(r.inverse(), Some(UndoRec::Renamed { from: "/b".into(), to: "/a".into() }));
+        assert_eq!(UndoRec::Copied(vec![]).inverse(), None);
+        assert!(UndoRec::Copied(vec![]).needs_confirm());
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("n.txt");
+        std::fs::write(&f, b"abc").unwrap();
+        let e = undo(&UndoRec::NewFile { path: f.clone(), len: 0 }).unwrap_err();
+        assert!(e.contains("修改"));
+        assert!(f.exists());
+        // 移動→復原→取消復原
+        let a = d.path().join("a.txt");
+        let b = d.path().join("b.txt");
+        std::fs::write(&a, b"1").unwrap();
+        std::fs::rename(&a, &b).unwrap();
+        let rec = UndoRec::Renamed { from: a.clone(), to: b.clone() };
+        undo(&rec).unwrap();
+        assert!(a.exists() && !b.exists());
+        undo(&rec.inverse().unwrap()).unwrap();
+        assert!(b.exists() && !a.exists());
     }
 }

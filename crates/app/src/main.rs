@@ -25,6 +25,7 @@ mod elevated;
 mod selftest;
 mod handoff;
 mod ipc;
+mod shellx;
 
 use eframe::egui;
 

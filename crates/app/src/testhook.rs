@@ -26,3 +26,8 @@ pub fn get(name: &str) -> Option<Rect> {
 pub fn clear() {
     RECTS.with(|m| m.borrow_mut().clear());
 }
+
+#[allow(dead_code)]
+pub fn all_names() -> Vec<String> {
+    RECTS.with(|m| m.borrow().keys().cloned().collect())
+}

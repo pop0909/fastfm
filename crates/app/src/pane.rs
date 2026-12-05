@@ -134,6 +134,24 @@ pub enum Action {
     BinEmpty,
     /// 把這個窗格的第 n 個分頁移到新視窗
     TabToNewWindow(usize),
+    /// 新增 ▸ 系統登錄的檔案類型
+    NewItem(fastfm_core::shellnew::NewItem),
+    /// 新增 ▸ 捷徑（開啟建立捷徑對話框）
+    NewShortcut,
+    /// 把剪貼簿的項目貼成捷徑
+    PasteShortcut,
+    /// 為選取的項目在同一資料夾建立捷徑
+    CreateShortcut,
+    /// 在終端機中開啟（None＝目前資料夾）
+    OpenTerminal(Option<PathBuf>),
+    /// 開啟檔案的方式 ▸ 指定的程式
+    OpenWithApp(String),
+    /// 傳送到 ▸ 目標
+    SendTo(PathBuf),
+    Share,
+    SelectAll,
+    Undo,
+    Redo,
 }
 
 struct Restore {
@@ -1068,10 +1086,79 @@ pub struct ItemInfo {
     pub in_zip: bool,
 }
 
-/// 項目右鍵選單（也給導覽窗格／預覽使用）
-pub fn item_menu(ui: &mut Ui, info: &ItemInfo, s: &Settings, actions: &mut Vec<Action>) {
+/// 選單項目旁的系統圖示（沒有就用文字圖示）
+fn icon_item(ui: &mut Ui, thumbs: &mut Option<&mut Thumbs>, key: Option<winshell::IconKey>, fallback: &str, text: &str) -> egui::Response {
+    let tex = match (thumbs.as_mut(), key) {
+        (Some(t), Some(k)) => t.icon(ui.ctx(), k, winshell::ICON_SMALL).map(|t| t.id()),
+        _ => None,
+    };
+    match tex {
+        Some(id) => ui.add(egui::Button::image_and_text(egui::Image::new((id, Vec2::splat(16.0))), text)),
+        None => ui.button(format!("{}  {}", fallback, text)),
+    }
+}
+
+/// 「開啟檔案的方式 ▸」子選單內容（建議的程式在背景列舉並快取）
+fn open_with_submenu(ui: &mut Ui, path: &Path, thumbs: &mut Option<&mut Thumbs>, actions: &mut Vec<Action>) {
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+    let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    if !ext.is_empty() {
+        match crate::shellx::open_with_list(&ext, ui.ctx()) {
+            None => {
+                ui.label(egui::RichText::new("載入中…").weak());
+            }
+            Some(v) => {
+                for h in v.iter() {
+                    let key = (h.name.to_lowercase().ends_with(".exe")).then(|| winshell::IconKey::File(PathBuf::from(&h.name)));
+                    let r = icon_item(ui, thumbs, key, ph::APP_WINDOW, &h.ui);
+                    rec(|| format!("menu.openwith.{}", h.ui), r.rect);
+                    if r.clicked() {
+                        actions.push(Action::OpenWithApp(h.name.clone()));
+                        ui.close_menu();
+                    }
+                }
+                if !v.is_empty() {
+                    ui.separator();
+                }
+            }
+        }
+    }
+    let r = ui.button(format!("{}  選擇其他應用程式…", ph::DOTS_THREE));
+    rec(|| "menu.選擇其他應用程式".into(), r.rect);
+    if r.clicked() {
+        actions.push(Action::OpenWith(path.to_path_buf()));
+        ui.close_menu();
+    }
+}
+
+/// 「傳送到 ▸」子選單內容（%APPDATA%\Microsoft\Windows\SendTo）
+fn send_to_submenu(ui: &mut Ui, thumbs: &mut Option<&mut Thumbs>, actions: &mut Vec<Action>) {
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+    match crate::shellx::sendto_list(ui.ctx()) {
+        None => {
+            ui.label(egui::RichText::new(if crate::shellx::sendto_dir().is_some() { "載入中…" } else { "（沒有項目）" }).weak());
+        }
+        Some(v) if v.is_empty() => {
+            ui.label(egui::RichText::new("（沒有項目）").weak());
+        }
+        Some(v) => {
+            for t in v.iter() {
+                let r = icon_item(ui, thumbs, Some(winshell::IconKey::File(t.path.clone())), ph::PAPER_PLANE_TILT, &t.name);
+                rec(|| format!("menu.sendto.{}", t.name), r.rect);
+                if r.clicked() {
+                    actions.push(Action::SendTo(t.path.clone()));
+                    ui.close_menu();
+                }
+            }
+        }
+    }
+}
+
+/// 項目右鍵選單（也給導覽窗格／預覽使用）。排列比照 Win11 檔案總管：
+/// 上方圖示列（剪下／複製／重新命名／分享／刪除），常用項目，最後「顯示更多選項」開系統完整選單。
+pub fn item_menu(ui: &mut Ui, info: &ItemInfo, s: &Settings, mut thumbs: Option<&mut Thumbs>, actions: &mut Vec<Action>) {
     use crate::settings::Cmd;
-    let mut item = |ui: &mut Ui, icon: &str, text: &str, sc: Option<Cmd>, a: Action| {
+    let item = |ui: &mut Ui, icon: &str, text: &str, sc: Option<Cmd>, a: Action, actions: &mut Vec<Action>| {
         let mut b = egui::Button::new(format!("{}  {}", icon, text));
         if let Some(c) = sc {
             b = b.shortcut_text(s.shortcut_text(c));
@@ -1085,52 +1172,72 @@ pub fn item_menu(ui: &mut Ui, info: &ItemInfo, s: &Settings, actions: &mut Vec<A
     };
     if info.in_zip {
         // 壓縮檔內：只能開啟（先解到暫存）與複製路徑
-        item(ui, if info.is_dir { ph::FOLDER_OPEN } else { ph::ARROW_SQUARE_OUT }, "開啟", None, Action::OpenFile(info.path.clone()));
+        item(ui, if info.is_dir { ph::FOLDER_OPEN } else { ph::ARROW_SQUARE_OUT }, "開啟", None, Action::OpenFile(info.path.clone()), actions);
         ui.separator();
-        item(ui, ph::LINK, "複製路徑", None, Action::CopyPath);
+        item(ui, ph::LINK, "複製為路徑", Some(Cmd::CopyPath), Action::CopyPath, actions);
         return;
     }
+    // 圖示列
+    ui.horizontal(|ui| {
+        let rename = if info.multi { ("批次重新命名…", Action::BatchRename) } else { ("重新命名", Action::Rename) };
+        let row: [(&str, &str, Option<Cmd>, Action); 5] = [
+            (ph::SCISSORS, "剪下", Some(Cmd::Cut), Action::Cut),
+            (ph::COPY, "複製", Some(Cmd::Copy), Action::Copy),
+            (ph::PENCIL_SIMPLE, rename.0, if info.multi { None } else { Some(Cmd::Rename) }, rename.1),
+            (ph::SHARE_NETWORK, "分享", None, Action::Share),
+            (ph::TRASH, "刪除（資源回收筒）", Some(Cmd::Delete), Action::Trash),
+        ];
+        for (icon, text, sc, a) in row {
+            let tip = match sc {
+                Some(c) => format!("{} ({})", text, s.shortcut_text(c)),
+                None => text.to_string(),
+            };
+            let r = ui.add(egui::Button::new(egui::RichText::new(icon).size(17.0)).min_size(Vec2::new(34.0, 28.0)).frame(false)).on_hover_text(tip);
+            rec(|| format!("menu.{}", text), r.rect);
+            if r.clicked() {
+                actions.push(a);
+                ui.close_menu();
+            }
+        }
+    });
+    ui.separator();
     let is_zip = !info.is_dir && fastfm_core::archive::is_zip_name(&info.path);
     if info.is_dir {
-        item(ui, ph::FOLDER_OPEN, "開啟", None, Action::OpenFile(info.path.clone()));
-        item(ui, ph::PLUS, "在新分頁開啟", None, Action::OpenInNewTab(info.path.clone()));
-        item(ui, ph::SQUARE_SPLIT_HORIZONTAL, "在另一側窗格開啟", None, Action::OpenInOtherPane(info.path.clone()));
+        item(ui, ph::FOLDER_OPEN, "開啟", None, Action::OpenFile(info.path.clone()), actions);
+        item(ui, ph::PLUS, "在新分頁開啟", None, Action::OpenInNewTab(info.path.clone()), actions);
+        item(ui, ph::SQUARE_SPLIT_HORIZONTAL, "在另一側窗格開啟", None, Action::OpenInOtherPane(info.path.clone()), actions);
     } else {
-        item(ui, ph::ARROW_SQUARE_OUT, "開啟", None, Action::OpenFile(info.path.clone()));
-        item(ui, ph::APP_WINDOW, "開啟檔案…", None, Action::OpenWith(info.path.clone()));
+        item(ui, ph::ARROW_SQUARE_OUT, "開啟", None, Action::OpenFile(info.path.clone()), actions);
+        let mb = ui.menu_button(format!("{}  開啟檔案的方式", ph::APP_WINDOW), |ui| open_with_submenu(ui, &info.path, &mut thumbs, actions));
+        rec(|| "menu.開啟檔案的方式".into(), mb.response.rect);
         if !info.multi && crate::elevated::can_run_as_admin(&info.path) {
-            item(ui, ph::SHIELD, "以系統管理員身分執行", None, Action::RunAsAdmin(info.path.clone()));
+            item(ui, ph::SHIELD, "以系統管理員身分執行", None, Action::RunAsAdmin(info.path.clone()), actions);
         }
     }
-    ui.separator();
-    item(ui, ph::SCISSORS, "剪下", Some(Cmd::Cut), Action::Cut);
-    item(ui, ph::COPY, "複製", Some(Cmd::Copy), Action::Copy);
-    item(ui, ph::CLIPBOARD, "貼上", Some(Cmd::Paste), Action::Paste);
-    ui.separator();
-    if info.multi {
-        item(ui, ph::PENCIL_SIMPLE, "批次重新命名…", None, Action::BatchRename);
-    } else {
-        item(ui, ph::PENCIL_SIMPLE, "重新命名", Some(Cmd::Rename), Action::Rename);
-    }
-    item(ui, ph::TRASH, "刪除（資源回收筒）", Some(Cmd::Delete), Action::Trash);
-    ui.separator();
-    if is_zip && !info.multi {
-        item(ui, ph::FILE_ZIP, "瀏覽壓縮檔內容", None, Action::OpenInNewTab(info.path.clone()));
-        item(ui, ph::ARROW_SQUARE_DOWN, "解壓縮到此處", None, Action::Extract { zip: info.path.clone(), to_folder: false });
-        let stem = info.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        item(ui, ph::FOLDER_SIMPLE, &format!("解壓縮到「{}」", stem), None, Action::Extract { zip: info.path.clone(), to_folder: true });
-    }
-    item(ui, ph::FILE_ZIP, "壓縮成 zip", None, Action::Compress);
-    ui.separator();
-    item(ui, ph::LINK, "複製路徑", None, Action::CopyPath);
     if info.is_dir {
         let pinned = s.pinned.contains(&info.path);
-        item(ui, if pinned { ph::PUSH_PIN_SLASH } else { ph::PUSH_PIN }, if pinned { "從快速存取取消釘選" } else { "釘選到快速存取" }, None, Action::Pin(info.path.clone()));
+        item(ui, if pinned { ph::PUSH_PIN_SLASH } else { ph::PUSH_PIN }, if pinned { "從快速存取取消釘選" } else { "釘選到快速存取" }, None, Action::Pin(info.path.clone()), actions);
     }
-    item(ui, ph::FOLDER_SIMPLE, "在檔案總管中顯示", None, Action::Reveal(info.path.clone()));
-    item(ui, ph::INFO, "內容", None, Action::Properties);
     ui.separator();
-    item(ui, ph::DOTS_THREE, "顯示更多選項", None, Action::ShellMenu);
+    if is_zip && !info.multi {
+        item(ui, ph::FILE_ZIP, "瀏覽壓縮檔內容", None, Action::OpenInNewTab(info.path.clone()), actions);
+        let stem = info.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        item(ui, ph::FOLDER_SIMPLE, &format!("解壓縮全部到「{}」", stem), None, Action::Extract { zip: info.path.clone(), to_folder: true }, actions);
+        item(ui, ph::ARROW_SQUARE_DOWN, "解壓縮到此處", None, Action::Extract { zip: info.path.clone(), to_folder: false }, actions);
+    }
+    item(ui, ph::FILE_ZIP, "壓縮成 ZIP 檔", None, Action::Compress, actions);
+    item(ui, ph::LINK, "複製為路徑", Some(Cmd::CopyPath), Action::CopyPath, actions);
+    item(ui, ph::ARROW_BEND_UP_RIGHT, "建立捷徑", None, Action::CreateShortcut, actions);
+    let mb = ui.menu_button(format!("{}  傳送到", ph::PAPER_PLANE_TILT), |ui| send_to_submenu(ui, &mut thumbs, actions));
+    rec(|| "menu.傳送到".into(), mb.response.rect);
+    ui.separator();
+    if info.is_dir && !info.multi {
+        item(ui, ph::TERMINAL_WINDOW, "在終端機中開啟", None, Action::OpenTerminal(Some(info.path.clone())), actions);
+    }
+    item(ui, ph::FOLDER_SIMPLE, "在檔案總管中顯示", None, Action::Reveal(info.path.clone()), actions);
+    item(ui, ph::INFO, "內容", None, Action::Properties, actions);
+    ui.separator();
+    item(ui, ph::DOTS_THREE, "顯示更多選項", None, Action::ShellMenu, actions);
 }
 
 /// 資源回收筒項目的右鍵選單
@@ -1159,6 +1266,9 @@ enum Ev {
 }
 
 pub struct ListCtx<'a> {
+    /// 可復原／取消復原的動作描述（顯示在空白處右鍵選單）
+    pub undo: Option<String>,
+    pub redo: Option<String>,
     pub pane_id: usize,
     pub active: bool,
     pub tz: i64,
@@ -1773,7 +1883,7 @@ impl Tab {
                     let n = self.selected.len().max(1);
                     row.context_menu(|ui| bin_item_menu(ui, n, actions));
                 } else if let Some(info) = info {
-                    row.context_menu(|ui| item_menu(ui, &info, s, actions));
+                    row.context_menu(|ui| item_menu(ui, &info, s, Some(&mut *lc.thumbs), actions));
                 }
             }
 
@@ -1961,33 +2071,83 @@ impl Tab {
                 }
                 if in_folder {
                     ui.separator();
-                    if ui.button(format!("{}  貼上", ph::CLIPBOARD)).clicked() {
-                        actions.push(Action::Paste);
-                        ui.close_menu();
+                    let bgi = |ui: &mut Ui, icon: &str, text: &str, sc: Option<crate::settings::Cmd>, a: Action, actions: &mut Vec<Action>| {
+                        let mut b = egui::Button::new(format!("{}  {}", icon, text));
+                        if let Some(c) = sc {
+                            b = b.shortcut_text(s.shortcut_text(c));
+                        }
+                        let r = ui.add(b);
+                        rec(|| format!("menu.bg.{}", text), r.rect);
+                        if r.clicked() {
+                            actions.push(a);
+                            ui.close_menu();
+                        }
+                    };
+                    use crate::settings::Cmd;
+                    bgi(ui, ph::CLIPBOARD, "貼上", Some(Cmd::Paste), Action::Paste, actions);
+                    bgi(ui, ph::ARROW_BEND_UP_RIGHT, "貼上捷徑", None, Action::PasteShortcut, actions);
+                    if let Some(u) = &lc.undo {
+                        bgi(ui, ph::ARROW_COUNTER_CLOCKWISE, &format!("復原{}", u), Some(Cmd::Undo), Action::Undo, actions);
                     }
-                    let nf = ui.button(format!("{}  新增資料夾", ph::FOLDER_SIMPLE_PLUS));
-                    rec(|| "menu.bg.新增資料夾".into(), nf.rect);
-                    if nf.clicked() {
-                        actions.push(Action::NewFolder);
-                        ui.close_menu();
+                    if let Some(r) = &lc.redo {
+                        bgi(ui, ph::ARROW_CLOCKWISE, &format!("取消復原{}", r), Some(Cmd::Redo), Action::Redo, actions);
                     }
                     ui.separator();
-                    if ui.button(format!("{}  複製此資料夾路徑", ph::LINK)).clicked() {
-                        actions.push(Action::CopyPath);
-                        ui.close_menu();
-                    }
-                    if ui.button(format!("{}  在檔案總管中開啟", ph::FOLDER_SIMPLE)).clicked() {
-                        actions.push(Action::Reveal(PathBuf::new()));
-                        ui.close_menu();
-                    }
-                    if ui.button(format!("{}  內容", ph::INFO)).clicked() {
-                        actions.push(Action::Properties);
-                        ui.close_menu();
-                    }
-                    if ui.button(format!("{}  顯示更多選項", ph::DOTS_THREE)).clicked() {
-                        actions.push(Action::ShellMenu);
-                        ui.close_menu();
-                    }
+                    // 新增 ▸：資料夾、捷徑，再來是系統登錄的檔案類型（背景載入並快取）
+                    let mb = ui.menu_button(format!("{}  新增", ph::PLUS_CIRCLE), |ui| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                        match crate::shellx::new_items() {
+                            None => {
+                                ui.label(egui::RichText::new("載入中…").weak());
+                            }
+                            Some(items) => {
+                                for (i, it) in items.iter().enumerate() {
+                                    let key = match it.kind {
+                                        fastfm_core::shellnew::NewKind::Folder => winshell::IconKey::Dir,
+                                        _ => winshell::IconKey::Ext(it.ext.trim_start_matches('.').to_string()),
+                                    };
+                                    let fallback = match it.kind {
+                                        fastfm_core::shellnew::NewKind::Folder => ph::FOLDER_SIMPLE_PLUS,
+                                        fastfm_core::shellnew::NewKind::Shortcut => ph::ARROW_BEND_UP_RIGHT,
+                                        _ => ph::FILE_PLUS,
+                                    };
+                                    let mut th = Some(&mut *lc.thumbs);
+                                    let r = if it.kind == fastfm_core::shellnew::NewKind::Folder {
+                                        // 資料夾附上快捷鍵
+                                        let tex = th.as_mut().and_then(|t| t.icon(ui.ctx(), key, winshell::ICON_SMALL).map(|t| t.id()));
+                                        let b = match tex {
+                                            Some(id) => egui::Button::image_and_text(egui::Image::new((id, Vec2::splat(16.0))), it.name.as_str()),
+                                            None => egui::Button::new(format!("{}  {}", fallback, it.name)),
+                                        };
+                                        ui.add(b.shortcut_text(s.shortcut_text(Cmd::NewFolder)))
+                                    } else {
+                                        icon_item(ui, &mut th, Some(key), fallback, &it.name)
+                                    };
+                                    rec(|| format!("menu.bg.新增.{}", it.name), r.rect);
+                                    if r.clicked() {
+                                        actions.push(match it.kind {
+                                            fastfm_core::shellnew::NewKind::Folder => Action::NewFolder,
+                                            fastfm_core::shellnew::NewKind::Shortcut => Action::NewShortcut,
+                                            _ => Action::NewItem(it.clone()),
+                                        });
+                                        ui.close_menu();
+                                    }
+                                    if i == 1 && items.len() > 2 {
+                                        ui.separator();
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    rec(|| "menu.bg.新增".into(), mb.response.rect);
+                    bgi(ui, ph::SELECTION_ALL, "全選", Some(Cmd::SelectAll), Action::SelectAll, actions);
+                    ui.separator();
+                    bgi(ui, ph::LINK, "複製此資料夾路徑", None, Action::CopyPath, actions);
+                    bgi(ui, ph::TERMINAL_WINDOW, "在終端機中開啟", None, Action::OpenTerminal(None), actions);
+                    bgi(ui, ph::FOLDER_SIMPLE, "在檔案總管中開啟", None, Action::Reveal(PathBuf::new()), actions);
+                    bgi(ui, ph::INFO, "內容", None, Action::Properties, actions);
+                    ui.separator();
+                    bgi(ui, ph::DOTS_THREE, "顯示更多選項", None, Action::ShellMenu, actions);
                 }
             });
             if dirty {
