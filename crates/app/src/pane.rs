@@ -2399,7 +2399,13 @@ fn breadcrumb(ui: &mut Ui, ar: Rect, pid: usize, t: &mut Tab, actions: &mut Vec<
     segs.push(("本機".into(), PathBuf::new()));
     let unc = fastfm_core::unc::parse_unc(&t.path.to_string_lossy());
     if t.mode == Mode::Search {
-        segs.push((format!("搜尋「{}」", t.search_text), t.search_root.clone()));
+        let label = if platform::is_root_view(&t.search_root) {
+            format!("搜尋「{}」", t.search_text)
+        } else {
+            let n = t.search_root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| t.search_root.display().to_string());
+            format!("在 {} 搜尋「{}」", n, t.search_text)
+        };
+        segs.push((label, t.search_root.clone()));
     } else if platform::is_bin(&t.path) {
         segs.push(("資源回收筒".into(), t.path.clone()));
     } else if let Some(u) = unc.as_ref().filter(|u| u.is_server_only()) {

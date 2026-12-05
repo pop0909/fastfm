@@ -620,9 +620,9 @@ impl Index {
                     if opts.cancel.load(Ordering::Relaxed) {
                         return false;
                     }
-                    match std::fs::metadata(p).and_then(|m| m.modified()) {
-                        Ok(t) => enc_time(crate::util::unix_secs(t)) != *mt,
-                        Err(_) => true,
+                    match walk::mtime_fast(p) {
+                        Some(t) => enc_time(t) != *mt,
+                        None => true,
                     }
                 })
                 .map(|(_, p, _)| p.clone())

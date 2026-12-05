@@ -126,6 +126,36 @@ pub fn read_dir_opt(dir: &Path, _meta: bool) -> std::io::Result<Vec<RawEnt>> {
 }
 
 /// 單一路徑的資訊（不跟隨連結）。
+/// 只讀修改時間（資料夾比對用）。Windows 用 GetFileAttributesExW，不必開檔案代碼，比 metadata() 快很多。
+pub fn mtime_fast(p: &Path) -> Option<i64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesExW, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA};
+        let s = p.as_os_str().to_string_lossy();
+        let lp = if s.starts_with(r"\\?\") {
+            s.to_string()
+        } else if let Some(rest) = s.strip_prefix(r"\\") {
+            format!(r"\\?\UNC\{}", rest)
+        } else {
+            format!(r"\\?\{}", s.replace('/', "\\"))
+        };
+        let w: Vec<u16> = std::ffi::OsStr::new(&lp).encode_wide().chain(std::iter::once(0)).collect();
+        unsafe {
+            let mut d: WIN32_FILE_ATTRIBUTE_DATA = std::mem::zeroed();
+            if GetFileAttributesExW(w.as_ptr(), GetFileExInfoStandard, &mut d as *mut _ as *mut _) == 0 {
+                return None;
+            }
+            let ft = ((d.ftLastWriteTime.dwHighDateTime as u64) << 32) | d.ftLastWriteTime.dwLowDateTime as u64;
+            Some(filetime_to_unix(ft))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::metadata(p).and_then(|m| m.modified()).ok().map(crate::util::unix_secs)
+    }
+}
+
 pub fn stat_raw(p: &Path) -> Option<RawEnt> {
     let md = std::fs::symlink_metadata(p).ok()?;
     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

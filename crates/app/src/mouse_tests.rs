@@ -1541,6 +1541,18 @@ fn index_follows_file_changes_and_settings_page() {
     h.frame(vec![]);
     idx_ready(&mut h);
     assert_eq!(find(&h, "吳"), vec!["吳改名.md", "吳某筆記.txt"], "重建後一致");
+    // 加入另一個資料夾 → 套用並重建，兩邊都搜得到
+    let d2 = tempfile::tempdir().unwrap();
+    std::fs::write(d2.path().join("吳第二處.txt"), "x").unwrap();
+    h.click("settings.index_add_text");
+    h.typ(&d2.path().display().to_string());
+    h.click("settings.index_add");
+    let _ = h.rect(&format!("settings.index_drive.{}", d2.path().display()));
+    h.click("settings.index_apply");
+    h.frame(vec![]);
+    idx_ready(&mut h);
+    assert_eq!(h.app.s.index_roots.len(), 2, "{:?}", h.app.s.index_roots);
+    assert_eq!(find(&h, "吳"), vec!["吳改名.md", "吳某筆記.txt", "吳第二處.txt"]);
     // 關閉索引 → 搜尋退回掃描
     h.click("settings.index_enabled");
     h.settle();

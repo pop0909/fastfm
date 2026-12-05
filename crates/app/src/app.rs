@@ -2676,10 +2676,16 @@ impl App {
             self.idx_drives = crate::idxsvc::fixed_drives();
         }
         let (roots, excl) = self.idx_draft.get_or_insert_with(|| (self.s.index_roots.clone(), self.s.index_excludes.join("\n")));
-        ui.label("要建立索引的磁碟（都不勾＝所有固定磁碟）：");
+        ui.label("要建立索引的磁碟或資料夾（都不勾＝所有固定磁碟）：");
+        let mut items: Vec<String> = self.idx_drives.iter().map(|d| d.display().to_string()).collect();
+        for r in roots.iter() {
+            if !items.iter().any(|k| k.eq_ignore_ascii_case(r)) {
+                items.push(r.clone());
+            }
+        }
         ui.horizontal_wrapped(|ui| {
-            for d in &self.idx_drives {
-                let k = d.display().to_string();
+            for k in &items {
+                let k = k.clone();
                 let mut on = roots.iter().any(|r| r.eq_ignore_ascii_case(&k));
                 let r = ui.checkbox(&mut on, &k);
                 rec(|| format!("settings.index_drive.{}", k), r.rect);
@@ -2691,6 +2697,22 @@ impl App {
                     }
                 }
             }
+        });
+        ui.horizontal(|ui| {
+            let id = egui::Id::new("idx_add_folder");
+            let mut txt: String = ui.data_mut(|d| d.get_temp::<String>(id).unwrap_or_default());
+            let r = ui.add(egui::TextEdit::singleline(&mut txt).desired_width(320.0).hint_text("加入資料夾，例如 D:\\Projects"));
+            rec(|| "settings.index_add_text".into(), r.rect);
+            let b = ui.add_enabled(!txt.trim().is_empty(), egui::Button::new("加入"));
+            rec(|| "settings.index_add".into(), b.rect);
+            if b.clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !txt.trim().is_empty()) {
+                let t = txt.trim().trim_matches('"').to_string();
+                if std::path::Path::new(&t).is_dir() && !roots.iter().any(|r| r.eq_ignore_ascii_case(&t)) {
+                    roots.push(t);
+                }
+                txt.clear();
+            }
+            ui.data_mut(|d| d.insert_temp(id, txt));
         });
         ui.label("排除的資料夾（一行一個）：");
         let r = ui.add(egui::TextEdit::multiline(excl).desired_rows(3).desired_width(f32::INFINITY).hint_text("例如 C:\\Windows\\WinSxS"));

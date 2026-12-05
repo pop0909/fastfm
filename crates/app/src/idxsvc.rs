@@ -64,6 +64,7 @@ pub enum Phase {
     Building(String),
     Syncing,
     Ready,
+    #[allow(dead_code)]
     Failed(String),
 }
 
@@ -255,7 +256,10 @@ fn publish(h: &IndexHandle, st: &Mutex<Status>, idx: Index, ms: u64, how: &str) 
 fn save(h: &IndexHandle, st: &Mutex<Status>, file: &Path) {
     let r = h.shared.read().unwrap().save(file);
     match r {
-        Ok(sz) => st.lock().unwrap().file_size = sz,
+        Ok(sz) => {
+            st.lock().unwrap().file_size = sz;
+            crate::log(&format!("index saved bytes={} file={}", sz, file.display()));
+        }
         Err(e) => crate::log(&format!("index save failed: {}", e)),
     }
 }
@@ -356,14 +360,25 @@ fn run(cfg: IndexCfg, h: IndexHandle, st: Arc<Mutex<Status>>, counter: Arc<Atomi
         if use_mft {
             caught = usn_catch_up(&h, &roots, &opts);
         }
+        let mut changed = caught;
         if !caught {
+            let t2 = Instant::now();
             let n = Index::reconcile(&h.shared, &opts);
-            crate::log(&format!("index reconcile changed={} ms={}", n, t0.elapsed().as_millis()));
+            changed = n > 0;
+            crate::log(&format!("index reconcile changed={} ms={}", n, t2.elapsed().as_millis()));
         }
         update_counts(&h, &st);
-        save(&h, &st, &cfg.file);
+        if changed || !loaded {
+            save(&h, &st, &cfg.file);
+        } else if let Ok(m) = std::fs::metadata(&cfg.file) {
+            st.lock().unwrap().file_size = m.len();
+        }
     }
     set_phase(&st, Phase::Ready, &ctx);
+    {
+        let s = st.lock().unwrap();
+        crate::log(&format!("index ready items={} mem={} file={} how={}", s.items, s.mem, s.file_size, s.how));
+    }
     watch_loop(&cfg, &roots, &h, &st, &opts, &cancel, &ctx, use_mft);
 }
 
