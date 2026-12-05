@@ -51,6 +51,8 @@ fn main() -> eframe::Result<()> {
         .with_inner_size(st.main_size.unwrap_or([1280.0, 760.0]))
         .with_min_inner_size([640.0, 400.0])
         .with_title(app::window_title())
+        // 不設的話 eframe 會用預設的 egui「e」圖示
+        .with_icon(app::app_icon())
         .with_drag_and_drop(true);
     if let Some(p) = st.main_pos {
         vp = vp.with_position(p);

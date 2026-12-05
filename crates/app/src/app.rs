@@ -228,6 +228,17 @@ enum WinReq {
     QuitAll,
 }
 
+/// 所有視窗（主視窗與子視窗）共用的標題列／工作列圖示；和 exe 內嵌的 fastfm.ico 同一張圖
+pub fn app_icon() -> Arc<egui::IconData> {
+    static ICON: std::sync::OnceLock<Arc<egui::IconData>> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        let img = image::load_from_memory_with_format(include_bytes!("../assets/icon64.png"), image::ImageFormat::Png).expect("內嵌圖示").into_rgba8();
+        let (width, height) = img.dimensions();
+        Arc::new(egui::IconData { rgba: img.into_raw(), width, height })
+    })
+    .clone()
+}
+
 /// 頂層面板的 Id：主視窗維持原本的名字，其他視窗加上視窗編號
 fn win_id(name: &str) -> egui::Id {
     match crate::pane::wid() {
@@ -3125,7 +3136,7 @@ impl App {
             }
             let w = &self.wins[k];
             let vid = w.vid;
-            let mut b = egui::ViewportBuilder::default().with_title(title.clone()).with_min_inner_size([640.0, 400.0]).with_drag_and_drop(true);
+            let mut b = egui::ViewportBuilder::default().with_title(title.clone()).with_icon(app_icon()).with_min_inner_size([640.0, 400.0]).with_drag_and_drop(true);
             let sz = w.init.size.unwrap_or([1100.0, 700.0]);
             b = b.with_inner_size([sz[0] / zoom, sz[1] / zoom]);
             if let Some(p) = w.init.pos {
@@ -3446,3 +3457,25 @@ impl App {
 #[cfg(test)]
 #[path = "mouse_tests.rs"]
 mod mouse_tests;
+
+#[cfg(test)]
+mod icon_tests {
+    #[test]
+    fn app_icon_is_decoded_and_shared() {
+        let a = super::app_icon();
+        assert_eq!((a.width, a.height), (64, 64));
+        assert_eq!(a.rgba.len(), 64 * 64 * 4);
+        // 圓角外透明、中心不透明
+        assert_eq!(a.rgba[3], 0);
+        assert_eq!(a.rgba[(32 * 64 + 32) * 4 + 3], 255);
+        assert!(std::sync::Arc::ptr_eq(&a, &super::app_icon()), "所有視窗用同一份");
+        // exe 內嵌的 .ico 存在且含 16／32／256
+        let ico = include_bytes!("../assets/fastfm.ico");
+        assert_eq!(&ico[0..4], &[0, 0, 1, 0]);
+        let n = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+        let sizes: Vec<u8> = (0..n).map(|i| ico[6 + i * 16]).collect();
+        for s in [16u8, 32, 48, 0] {
+            assert!(sizes.contains(&s), "{:?}", sizes);
+        }
+    }
+}
