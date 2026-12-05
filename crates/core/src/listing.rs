@@ -145,25 +145,31 @@ pub fn sorted_indices(entries: &[Entry], key: SortKey, desc: bool, filter: &str,
             (show_hidden || !e.hidden) && (f.is_empty() || e.name().to_lowercase().contains(&f))
         })
         .collect();
+    use rayon::prelude::*;
+    // 先算好排序鍵再平行排序（10 萬筆也只要幾十毫秒）
     match key {
         SortKey::Name => {
-            idx.sort_by_cached_key(|&i| {
-                let e = &entries[i as usize];
-                (!e.is_dir, NatKey(e.name().to_lowercase()))
-            });
+            let mut k: Vec<(bool, NatKey, u32)> =
+                idx.par_iter().map(|&i| { let e = &entries[i as usize]; (!e.is_dir, NatKey(e.name().to_lowercase()), i) }).collect();
+            k.par_sort_unstable();
+            idx = k.into_iter().map(|x| x.2).collect();
         }
-        SortKey::Size => idx.sort_by_key(|&i| {
+        SortKey::Size => idx.par_sort_unstable_by_key(|&i| {
             let e = &entries[i as usize];
-            (!e.is_dir, e.size)
+            (!e.is_dir, e.size, i)
         }),
-        SortKey::Modified => idx.sort_by_key(|&i| {
+        SortKey::Modified => idx.par_sort_unstable_by_key(|&i| {
             let e = &entries[i as usize];
-            (!e.is_dir, e.modified)
+            (!e.is_dir, e.modified, i)
         }),
-        SortKey::Kind => idx.sort_by_cached_key(|&i| {
-            let e = &entries[i as usize];
-            (!e.is_dir, e.extension_lower(), NatKey(e.name().to_lowercase()))
-        }),
+        SortKey::Kind => {
+            let mut k: Vec<(bool, String, NatKey, u32)> = idx
+                .par_iter()
+                .map(|&i| { let e = &entries[i as usize]; (!e.is_dir, e.extension_lower(), NatKey(e.name().to_lowercase()), i) })
+                .collect();
+            k.par_sort_unstable();
+            idx = k.into_iter().map(|x| x.3).collect();
+        }
     }
     if desc {
         // 反轉但資料夾仍在前

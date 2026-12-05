@@ -723,6 +723,7 @@ dependencies = [
  "fastfm-core",
  "image",
  "memmap2",
+ "rayon",
  "syntect",
  "windows 0.58.0",
 ]
