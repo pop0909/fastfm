@@ -1362,19 +1362,39 @@ fn default_file_manager_toggle_confirm_and_restore() {
     assert!(matches!(h.app.confirm, Some(Confirm::DefaultFm)), "啟用前要說明並確認");
     h.click("confirm.no");
     assert!(!crate::fmreg::is_enabled(&*h.app.reg));
+    // 測試執行檔不在安裝位置：「用目前位置」（alt）直接指向自己
     h.click("settings.default_fm");
-    h.click("confirm.yes");
+    h.click("confirm.alt");
     h.settle();
-    assert!(crate::fmreg::is_enabled(&*h.app.reg));
+    assert!(crate::fmreg::is_enabled(&*h.app.reg), "status={}", h.app.status);
     assert_eq!(h.app.reg.get(r"Software\Classes\Directory\shell", "").as_deref(), Some("fastfm"));
     assert!(h.app.reg.get(r"Software\Classes\Directory\shell\fastfm\command", "").unwrap().ends_with("\"%1\""));
     assert!(crate::fmreg::backup_file().starts_with(appdata.path()) && crate::fmreg::backup_file().exists(), "要先備份原值");
+    let script = std::fs::read(crate::fmreg::restore_script_file()).unwrap();
+    assert_eq!(&script[..2], &[0xFF, 0xFE], "備用還原檔是 UTF-16 .reg");
     h.click("settings.restore_explorer");
     h.settle();
     assert!(!crate::fmreg::is_enabled(&*h.app.reg), "status={} log={:?}", h.app.status, h.app.log_actions);
     assert_eq!(h.app.reg.get(r"Software\Classes\Directory\shell", "").as_deref(), Some("none"), "還原成原本的值");
     assert!(h.app.reg.get(r"Software\Classes\Directory\shell\fastfm\command", "").is_none());
     assert!(!crate::fmreg::backup_file().exists());
+    assert!(!crate::fmreg::restore_script_file().exists());
+    // 「安裝並設為預設（建議）」：複製到 %LOCALAPPDATA%\Programs\fastfm 再指向那份
+    let local = tempfile::tempdir().unwrap();
+    std::env::set_var("LOCALAPPDATA", local.path());
+    h.click("settings.default_fm");
+    h.click("confirm.yes");
+    h.settle();
+    let inst = local.path().join("Programs").join("fastfm").join("fastfm.exe");
+    assert!(inst.exists(), "status={}", h.app.status);
+    assert_eq!(fastfm_core::defaultfm::registered_exe(&*h.app.reg), Some(inst.clone()));
+    assert!(h.app.status.contains("已安裝到"), "{}", h.app.status);
+    // 備份檔被刪也要能一鍵還原
+    std::fs::remove_file(crate::fmreg::backup_file()).unwrap();
+    h.click("settings.restore_explorer");
+    h.settle();
+    assert!(!fastfm_core::defaultfm::any_registration(&*h.app.reg), "status={}", h.app.status);
+    std::env::remove_var("LOCALAPPDATA");
     std::env::remove_var("APPDATA");
 }
 
@@ -1965,4 +1985,25 @@ fn multiwindow_menus_and_state_do_not_leak_between_windows() {
     h.frame(vec![]);
     assert!(testhook::get("confirm.yes").is_some(), "子視窗畫確認框");
     h.app.confirm = None;
+}
+
+#[test]
+fn forwarded_open_request_opens_new_window_with_selection() {
+    let d = data();
+    let r = tempfile::tempdir().unwrap();
+    let mut h = H::new(d.path(), r.path());
+    let c = h.ctx.clone();
+    let target = d.path().join("aaa_dir");
+    h.app.open_request(crate::ipc::OpenReq { left: Some(d.path().to_path_buf()), select: Some("aaa_dir".into()), note: Some("找不到「X」，改開最近的上層資料夾".into()) }, &c);
+    h.settle();
+    assert_eq!(h.app.wins.len(), 1);
+    assert_eq!(h.app.wins[0].panes[0].tabs[0].path, d.path());
+    assert!(h.app.status.contains("找不到"), "{}", h.app.status);
+    assert!(h.app.log_actions.iter().any(|a| a == "ipc-open"));
+    // Win+E（沒有路徑）→ 本機
+    h.app.open_request(crate::ipc::OpenReq::default(), &c);
+    h.settle();
+    assert_eq!(h.app.wins.len(), 2);
+    assert_eq!(h.app.wins[1].panes[0].tabs[0].path, std::path::PathBuf::new());
+    let _ = target;
 }

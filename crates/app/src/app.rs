@@ -49,6 +49,8 @@ enum Confirm {
     EmptyBin { stage: u8 },
     /// 設為預設檔案管理員（說明 + 確認）
     DefaultFm,
+    /// 啟動時發現預設檔案管理器指向的 FastFM 已不存在
+    FmMissing { registered: PathBuf },
 }
 
 struct OpDone {
@@ -318,6 +320,8 @@ pub struct App {
     /// 登錄檔（預設檔案管理員）；測試用記憶體版本
     pub reg: Box<dyn Registry>,
     default_fm_on: Option<bool>,
+    /// 下一格要把這個視窗帶到最前面（0＝主視窗）
+    focus_next: Option<u64>,
     clip: Option<(Vec<PathBuf>, bool)>,
     confirm: Option<Confirm>,
     rename_tool: RenameTool,
@@ -392,6 +396,7 @@ fn usable(p: &std::path::Path) -> bool {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, args: Args) -> App {
+        crate::ipc::set_ctx(&cc.egui_ctx);
         #[cfg(windows)]
         {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -429,6 +434,17 @@ impl App {
         let root_geom = WinGeom { pos: s.main_pos, size: s.main_size, inner: None };
         left.tab_mut().pending_select = args.select.clone();
         let active = if s.dual { s.active_pane.min(1) } else { 0 };
+        let reg = if persist { crate::fmreg::system_registry() } else { crate::fmreg::mem_registry() };
+        // 預設檔案管理器指向別的 FastFM：那個 exe 不見了就跳出提醒（開資料夾會失敗），還在就只在狀態列提示
+        let mut startup_status = args.note.clone().unwrap_or_default();
+        let mut startup_confirm = None;
+        if let Some(other) = crate::fmreg::registered_elsewhere(&*reg) {
+            if other.exists() {
+                startup_status = format!("預設檔案管理器使用的是另一個 FastFM：{}", other.display());
+            } else {
+                startup_confirm = Some(Confirm::FmMissing { registered: other });
+            }
+        }
         App {
             panes: [left, right],
             active,
@@ -440,10 +456,11 @@ impl App {
                 pc.set_repaint(ctx);
                 pc
             },
-            reg: if persist { crate::fmreg::system_registry() } else { crate::fmreg::mem_registry() },
+            reg,
             default_fm_on: None,
+            focus_next: None,
             clip: None,
-            confirm: None,
+            confirm: startup_confirm,
             rename_tool: RenameTool::default(),
             dupes: DupesTool::default(),
             space: SpaceTool::default(),
@@ -459,7 +476,7 @@ impl App {
             idx_test: false,
             ops_rx: None,
             busy: None,
-            status: String::new(),
+            status: startup_status,
             show_settings: false,
             settings_page: SettingsPage::Look,
             capture: None,
@@ -969,9 +986,23 @@ impl App {
         self.default_fm_on = None;
     }
 
+    /// 先把自己安裝到 %LOCALAPPDATA%\Programs\fastfm，再把預設檔案管理員指向安裝好的那份
+    pub fn set_default_fm_install(&mut self) {
+        let r = match crate::fmreg::install_target() {
+            Some(t) => crate::fmreg::install_to(&crate::fmreg::exe_path(), &t).and_then(|_| crate::fmreg::enable_with(&mut *self.reg, &t)).map(|_| t),
+            None => Err("找不到 %LOCALAPPDATA%".into()),
+        };
+        self.status = match r {
+            Ok(t) => format!("已安裝到 {} 並設為預設檔案管理員", t.display()),
+            Err(e) => format!("安裝失敗：{}", e),
+        };
+        self.log_actions.push("default_fm install".into());
+        self.default_fm_on = None;
+    }
+
     pub fn default_fm_enabled(&mut self) -> bool {
         if self.default_fm_on.is_none() {
-            self.default_fm_on = Some(crate::fmreg::is_enabled(&*self.reg));
+            self.default_fm_on = Some(crate::fmreg::any_registration(&*self.reg));
         }
         self.default_fm_on.unwrap()
     }
@@ -1693,6 +1724,7 @@ impl App {
         crate::pane::CUR_WIN.store(0, Ordering::Relaxed);
         self.root_close(ctx);
         self.track_geom(ctx, 0);
+        self.handle_open_requests(ctx);
         // 1. 背景工作（所有視窗的分頁）
         let sh = self.s.show_hidden;
         let dg = GroupBy::from_code(self.s.group_by);
@@ -2661,7 +2693,13 @@ impl App {
             SettingsPage::Behavior => {
                 h(ui, "預設檔案管理員");
                 let on = self.default_fm_enabled();
-                ui.label(if on { "目前：FastFM 是預設檔案管理員（Win+E、開啟資料夾）" } else { "目前：使用 Windows 檔案總管" });
+                let reg_exe = fastfm_core::defaultfm::registered_exe(&*self.reg);
+                ui.label(match (&reg_exe, on) {
+                    (Some(p), _) if !p.exists() => format!("目前：指向的 FastFM 已不存在（{}），請按「還原成檔案總管」或重新設定", p.display()),
+                    (Some(p), _) => format!("目前：FastFM 是預設檔案管理員（{}）", p.display()),
+                    (None, true) => "目前：FastFM 是預設檔案管理員".to_string(),
+                    (None, false) => "目前：使用 Windows 檔案總管".to_string(),
+                });
                 let mut want = on;
                 let r = ui.checkbox(&mut want, "把 FastFM 設為預設檔案管理員（Win+E、開啟資料夾）");
                 rec(|| "settings.default_fm".into(), r.rect);
@@ -2672,10 +2710,23 @@ impl App {
                         self.set_default_fm(false);
                     }
                 }
-                let b = ui.add_enabled(on || crate::fmreg::backup_file().exists(), egui::Button::new(format!("{}  還原成檔案總管", ph::ARROW_COUNTER_CLOCKWISE)));
-                rec(|| "settings.restore_explorer".into(), b.rect);
-                if b.clicked() {
-                    self.set_default_fm(false);
+                ui.horizontal(|ui| {
+                    let b = ui.add_enabled(on || crate::fmreg::backup_file().exists(), egui::Button::new(format!("{}  還原成檔案總管", ph::ARROW_COUNTER_CLOCKWISE)));
+                    rec(|| "settings.restore_explorer".into(), b.rect);
+                    if b.clicked() {
+                        self.set_default_fm(false);
+                    }
+                    let sf = crate::fmreg::restore_script_file();
+                    if sf.exists() {
+                        let b = ui.button("開啟備用還原檔位置");
+                        rec(|| "settings.restore_script".into(), b.rect);
+                        if b.clicked() {
+                            let _ = platform::reveal(&sf);
+                        }
+                    }
+                });
+                if crate::fmreg::restore_script_file().exists() {
+                    ui.weak(format!("就算 FastFM 被刪掉，雙擊「{}」也能還原成檔案總管。", crate::fmreg::restore_script_file().display()));
                 }
                 ui.weak("只寫入目前使用者（HKCU），不需要系統管理員權限；寫入前會備份原本的值，還原時完整寫回。");
                 h(ui, "檔案");
@@ -2788,16 +2839,33 @@ impl App {
                 Confirm::Purge { items, .. } => ("再次確認：永久刪除", format!("最後確認：這 {} 個項目會從資源回收筒永久刪除，無法從任何地方還原。\n真的要刪除嗎？", items.len())),
                 Confirm::EmptyBin { stage: 0 } => ("清空資源回收筒", "確定要清空資源回收筒嗎？\n裡面所有項目都會被永久刪除，無法還原。".to_string()),
                 Confirm::EmptyBin { .. } => ("再次確認：清空資源回收筒", "最後確認：資源回收筒中的所有項目都會永久刪除。\n真的要清空嗎？".to_string()),
+                Confirm::FmMissing { registered } => (
+                    "預設檔案管理器找不到 FastFM",
+                    format!(
+                        "預設檔案管理器指向的 FastFM 已經不存在：\n{}\n\n\
+                         這樣雙擊資料夾或按 Win+E 可能會失敗。要怎麼處理？\n\n目前的 FastFM：{}",
+                        registered.display(),
+                        crate::fmreg::exe_path().display()
+                    ),
+                ),
                 Confirm::DefaultFm => (
                     "設為預設檔案管理員",
                     format!(
                         "FastFM 會寫入目前使用者的登錄檔（HKCU，不需要系統管理員權限），讓下列動作改用 FastFM 開啟：\n\
                          ・Win+E\n・開啟資料夾、磁碟機（例如雙擊桌面上的資料夾）\n\n\
                          寫入前會先備份原本的值到：\n{}\n\n\
-                         隨時可以在設定按「還原成檔案總管」完全還原。\n\
-                         注意：如果之後搬移或刪除 fastfm.exe，請先還原。\n\n目前的 FastFM：{}",
+                         隨時可以在設定按「還原成檔案總管」完全還原；另外也會產生一個不需要 FastFM 的還原檔：\n{}\n\n目前的 FastFM：{}{}",
                         crate::fmreg::backup_file().display(),
-                        crate::fmreg::exe_path().display()
+                        crate::fmreg::restore_script_file().display(),
+                        crate::fmreg::exe_path().display(),
+                        if crate::fmreg::current_is_stable() {
+                            String::new()
+                        } else {
+                            format!(
+                                "\n\n這個位置（例如桌面、下載）很容易被搬走或刪掉，之後開資料夾就會失敗。\n建議先安裝到：{}",
+                                crate::fmreg::install_target().map(|p| p.display().to_string()).unwrap_or_default()
+                            )
+                        }
                     ),
                 ),
             };
@@ -2807,9 +2875,17 @@ impl App {
                 Confirm::Purge { stage: 0, .. } | Confirm::EmptyBin { stage: 0 } => "繼續…",
                 Confirm::Purge { .. } => "永久刪除",
                 Confirm::EmptyBin { .. } => "清空",
+                Confirm::DefaultFm if !crate::fmreg::current_is_stable() => "安裝並設為預設（建議）",
                 Confirm::DefaultFm => "設為預設",
+                Confirm::FmMissing { .. } => "改用這個 FastFM",
                 _ => "確定 (Enter)",
             };
+            let alt_label = match c {
+                Confirm::DefaultFm if !crate::fmreg::current_is_stable() => Some("用目前位置"),
+                Confirm::FmMissing { .. } => Some("還原成檔案總管"),
+                _ => None,
+            };
+            let mut alt = false;
             let mut yes = false;
             let mut no = false;
             // 半透明遮罩，讓對話框更明顯
@@ -2825,6 +2901,13 @@ impl App {
                     if y.clicked() {
                         yes = true;
                     }
+                    if let Some(l) = alt_label {
+                        let a = ui.add(egui::Button::new(l).min_size(Vec2::new(110.0, 30.0)));
+                        rec(|| "confirm.alt".into(), a.rect);
+                        if a.clicked() {
+                            alt = true;
+                        }
+                    }
                     let n = ui.add(egui::Button::new("取消 (Esc)").min_size(Vec2::new(90.0, 30.0)));
                     rec(|| "confirm.no".into(), n.rect);
                     if n.clicked() {
@@ -2832,7 +2915,7 @@ impl App {
                     }
                 });
             });
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) && !dangerous && !matches!(self.confirm, Some(Confirm::DefaultFm)) {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) && !dangerous && !matches!(self.confirm, Some(Confirm::DefaultFm) | Some(Confirm::FmMissing { .. })) {
                 yes = true;
             }
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
@@ -2856,7 +2939,15 @@ impl App {
                     Confirm::Purge { items, .. } => self.do_purge(Some(items), ctx),
                     Confirm::EmptyBin { stage: 0 } => self.confirm = Some(Confirm::EmptyBin { stage: 1 }),
                     Confirm::EmptyBin { .. } => self.do_purge(None, ctx),
+                    Confirm::DefaultFm if !crate::fmreg::current_is_stable() => self.set_default_fm_install(),
                     Confirm::DefaultFm => self.set_default_fm(true),
+                    Confirm::FmMissing { .. } => self.set_default_fm(true),
+                }
+            } else if alt {
+                match self.confirm.take().unwrap() {
+                    Confirm::DefaultFm => self.set_default_fm(true),
+                    Confirm::FmMissing { .. } => self.set_default_fm(false),
+                    _ => {}
                 }
             } else if no {
                 self.confirm = None;
@@ -3186,6 +3277,29 @@ impl App {
                 self.status = if self.wins.is_empty() { "已關閉視窗".into() } else { format!("已關閉視窗（還有 {} 個）", self.wins.len() + 1) };
             }
         }
+    }
+
+    /// 其他 FastFM 程序轉過來的「開資料夾」請求（雙擊資料夾、Win+E）：各開一個新視窗並帶到最前面
+    fn handle_open_requests(&mut self, ctx: &egui::Context) {
+        if let Some(v) = self.focus_next.take() {
+            let id = if v == 0 { egui::ViewportId::ROOT } else { Self::child_viewport_id(v) };
+            ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
+        }
+        for r in crate::ipc::take() {
+            self.open_request(r, ctx);
+        }
+    }
+
+    pub fn open_request(&mut self, r: crate::ipc::OpenReq, ctx: &egui::Context) {
+        let path = r.left.unwrap_or_default();
+        let mut tab = Tab::new(path, ctx, self.s.show_hidden, self.s.default_view);
+        tab.pending_select = r.select;
+        self.open_window(tab, None, ctx);
+        self.focus_next = Some(self.next_vid - 1);
+        if let Some(n) = r.note {
+            self.status = n;
+        }
+        self.log_actions.push("ipc-open".into());
     }
 
     /// 開新視窗（at：放開分頁的螢幕位置，邏輯像素）

@@ -427,8 +427,10 @@ fn watch_loop(cfg: &IndexCfg, roots: &[PathBuf], h: &IndexHandle, st: &Mutex<Sta
         let vols: Vec<fastfm_core::ntfs::Volume> = roots.iter().filter_map(|r| fastfm_core::ntfs::Volume::open(r).ok()).collect();
         if !vols.is_empty() {
             st.lock().unwrap().watching = "USN Journal".into();
+            let mut nap = Duration::from_millis(120);
             while !cancel.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(1000));
+                std::thread::sleep(nap);
+                let t0 = Instant::now();
                 for v in &vols {
                     let (jid, usn) = {
                         let g = h.shared.read().unwrap();
@@ -465,6 +467,8 @@ fn watch_loop(cfg: &IndexCfg, roots: &[PathBuf], h: &IndexHandle, st: &Mutex<Sta
                         }
                     }
                 }
+                // 讀日誌很便宜（約 120ms 一次）；大量變動時依花費拉長間隔，避免吃滿 CPU
+                nap = (t0.elapsed() * Batcher::COOL).clamp(Duration::from_millis(120), Duration::from_secs(2));
                 if dirty && last_save.elapsed() > Duration::from_secs(300) {
                     save(h, st, &cfg.file);
                     dirty = false;
@@ -497,10 +501,9 @@ fn watch_loop(cfg: &IndexCfg, roots: &[PathBuf], h: &IndexHandle, st: &Mutex<Sta
     st.lock().unwrap().watching = format!("ReadDirectoryChangesW（{} 個磁碟）", n);
     let mut pending: HashSet<PathBuf> = HashSet::new();
     let mut rescan = false;
-    let mut first = None::<Instant>;
-    let mut last = Instant::now();
+    let mut b = Batcher::new(Instant::now());
     while !cancel.load(Ordering::Relaxed) {
-        match rx.recv_timeout(Duration::from_millis(250)) {
+        match rx.recv_timeout(b.timeout(Instant::now())) {
             Ok(Ok(ev)) => {
                 if ev.need_rescan() {
                     rescan = true;
@@ -513,20 +516,41 @@ fn watch_loop(cfg: &IndexCfg, roots: &[PathBuf], h: &IndexHandle, st: &Mutex<Sta
                         pending.insert(p);
                     }
                 }
-                first.get_or_insert_with(Instant::now);
-                last = Instant::now();
+                b.event(Instant::now());
             }
             Ok(Err(_)) => {
                 // 監看錯誤（通常是緩衝溢位）：用資料夾時間比對補上
                 rescan = true;
-                first.get_or_insert_with(Instant::now);
+                b.event(Instant::now());
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        let due = first.map(|f| last.elapsed() > Duration::from_millis(300) || f.elapsed() > Duration::from_secs(2)).unwrap_or(false);
-        if due {
-            first = None;
+        // 把已經排隊的事件一起收進這一批（不多等）
+        while let Ok(r) = rx.try_recv() {
+            let ev = match r {
+                Ok(ev) => ev,
+                Err(_) => {
+                    rescan = true;
+                    b.event(Instant::now());
+                    continue;
+                }
+            };
+            if ev.need_rescan() {
+                rescan = true;
+            }
+            if !matches!(ev.kind, notify::EventKind::Access(_)) {
+                for p in ev.paths {
+                    if !idx_dir.is_empty() && norm_key(&p).starts_with(&idx_dir) {
+                        continue;
+                    }
+                    pending.insert(p);
+                }
+            }
+            b.event(Instant::now());
+        }
+        if b.due(Instant::now()) {
+            let t0 = Instant::now();
             let paths: Vec<PathBuf> = pending.drain().collect();
             let mut changed = Index::refresh_paths(&h.shared, &paths, opts);
             if rescan {
@@ -538,6 +562,7 @@ fn watch_loop(cfg: &IndexCfg, roots: &[PathBuf], h: &IndexHandle, st: &Mutex<Sta
                 update_counts(h, st);
                 ctx.request_repaint();
             }
+            b.done(Instant::now(), t0.elapsed());
         }
         if dirty && last_save.elapsed() > Duration::from_secs(300) {
             save(h, st, &cfg.file);
@@ -551,11 +576,99 @@ fn watch_loop(cfg: &IndexCfg, roots: &[PathBuf], h: &IndexHandle, st: &Mutex<Sta
     }
 }
 
+/// 檔案變動的批次排程：
+/// - 安靜 QUIET 後就套用（單一變動約 40ms 內反映到搜尋）
+/// - 一直有變動（大量複製、解壓縮）時最多等 MAX_WAIT 一定套用一次
+/// - 套用完要冷卻「這批花費 × COOL」，讓索引更新最多吃約 1/(1+COOL) 顆核心
+pub struct Batcher {
+    first: Option<Instant>,
+    last: Instant,
+    cool_until: Instant,
+}
+impl Batcher {
+    pub const QUIET: Duration = Duration::from_millis(40);
+    pub const MAX_WAIT: Duration = Duration::from_millis(500);
+    pub const IDLE: Duration = Duration::from_millis(250);
+    pub const COOL: u32 = 3;
+    pub fn new(now: Instant) -> Batcher {
+        Batcher { first: None, last: now, cool_until: now }
+    }
+    pub fn event(&mut self, now: Instant) {
+        self.first.get_or_insert(now);
+        self.last = now;
+    }
+    /// 這批最早可套用的時間
+    fn ready_at(&self) -> Option<Instant> {
+        let f = self.first?;
+        let t = (self.last + Self::QUIET).min(f + Self::MAX_WAIT);
+        Some(t.max(self.cool_until))
+    }
+    pub fn due(&self, now: Instant) -> bool {
+        self.ready_at().map(|t| now >= t).unwrap_or(false)
+    }
+    pub fn timeout(&self, now: Instant) -> Duration {
+        match self.ready_at() {
+            Some(t) => t.saturating_duration_since(now).max(Duration::from_millis(1)),
+            None => Self::IDLE,
+        }
+    }
+    pub fn done(&mut self, now: Instant, cost: Duration) {
+        self.first = None;
+        self.cool_until = now + (cost * Self::COOL).min(Duration::from_secs(2));
+    }
+}
+
 fn idle_until_cancel(h: &IndexHandle, st: &Mutex<Status>, file: &Path, cancel: &AtomicBool, dirty: bool) {
     while !cancel.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(200));
     }
     if dirty {
         save(h, st, file);
+    }
+}
+
+#[cfg(test)]
+mod batcher_tests {
+    use super::Batcher;
+    use std::time::{Duration, Instant};
+    const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    #[test]
+    fn single_change_applies_after_quiet() {
+        let t0 = Instant::now();
+        let mut b = Batcher::new(t0);
+        assert!(!b.due(t0));
+        assert_eq!(b.timeout(t0), Batcher::IDLE);
+        b.event(t0);
+        assert!(!b.due(t0 + MS(39)));
+        assert!(b.due(t0 + MS(40)));
+        assert_eq!(b.timeout(t0 + MS(10)), MS(30));
+        b.done(t0 + MS(41), MS(1));
+        assert!(!b.due(t0 + MS(500)), "套用後沒新事件就不再觸發");
+    }
+
+    #[test]
+    fn storm_is_capped_and_cooled() {
+        let t0 = Instant::now();
+        let mut b = Batcher::new(t0);
+        // 每 10ms 一個事件，永遠不安靜 → 500ms 時一定套用
+        let mut t = t0;
+        while !b.due(t) {
+            b.event(t);
+            t += MS(10);
+            assert!(t < t0 + MS(600));
+        }
+        assert!(t >= t0 + Batcher::MAX_WAIT && t <= t0 + Batcher::MAX_WAIT + MS(10));
+        // 這批花了 200ms → 冷卻 600ms，期間就算安靜也不套用
+        let end = t + MS(200);
+        b.done(end, MS(200));
+        b.event(end + MS(1));
+        assert!(!b.due(end + MS(100)));
+        assert!(!b.due(end + MS(599)));
+        assert!(b.due(end + MS(600)));
+        // 冷卻上限 2 秒
+        b.done(end, Duration::from_secs(10));
+        b.event(end);
+        assert!(b.due(end + Duration::from_secs(2)));
     }
 }

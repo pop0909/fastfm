@@ -43,12 +43,14 @@ pub fn run(dir: &Path) -> i32 {
     let only = std::env::var("FASTFM_SELFTEST_ONLY").unwrap_or_default();
     let want = |k: &str| only.is_empty() || only.split(',').any(|x| x == k);
     type Sec = fn(&mut Rep, &Path, &Path);
-    let secs: [(&str, &str, Sec); 5] = [
+    let secs: [(&str, &str, Sec); 7] = [
         ("bin", "1. 資源回收筒", t_bin),
         ("preview", "2. 預覽", t_preview),
         ("menu", "3. 原生右鍵選單（只列舉）", t_menu),
         ("index", "4. 索引／搜尋", t_index),
         ("ops", "5. 檔案操作", t_ops),
+        ("args", "6. 預設檔案管理器：命令列位置解析（只解析，不轉交、不碰登錄檔）", t_args),
+        ("ipc", "7. 單一實例具名管道（測試專用管道名稱）", t_ipc),
     ];
     for (k, title, f) in secs {
         if !want(k) {
@@ -85,6 +87,58 @@ fn t_bin(r: &mut Rep, _dir: &Path, work: &Path) {
         let n = all.len();
         (all.into_iter().filter(|i| i.name == name && same_dir(&i.original_parent, &bdir)).collect(), n, t.elapsed())
     };
+    // 列表速度：快速（讀 $I）vs Shell 列舉，並比對內容
+    #[cfg(windows)]
+    {
+        let t = Instant::now();
+        let fast = fastfm_core::rbin::list_fast();
+        let tf = t.elapsed();
+        let t = Instant::now();
+        let shell = fastfm_core::recycle::shell_list();
+        let ts = t.elapsed();
+        match (&fast, &shell) {
+            (Some(f), Ok(sv)) => {
+                let mut fa: Vec<String> = f.iter().map(|i| format!("{}|{}", fastfm_core::rbin::r_name(&i.id), i.name)).collect();
+                let mut sa: Vec<String> = sv.iter().map(|t| format!("{}|{}", fastfm_core::rbin::r_name(&t.id), t.name)).collect();
+                fa.sort();
+                sa.sort();
+                let same = fa == sa;
+                r.check(same, &format!("快速列表 {} 筆 {}，Shell 列表 {} 筆 {}，內容{}", f.len(), ms(tf), sv.len(), ms(ts), if same { "一致" } else { "不一致" }));
+                if !same {
+                    let only_f: Vec<&String> = fa.iter().filter(|x| !sa.contains(x)).take(5).collect();
+                    let only_s: Vec<&String> = sa.iter().filter(|x| !fa.contains(x)).take(5).collect();
+                    r.line(&format!("    只在快速：{:?}  只在 Shell：{:?}", only_f, only_s));
+                }
+                if let Some(t0) = sv.first() {
+                    let id = t0.id.to_string_lossy();
+                    let masked: String = id.split('\\').map(|seg| if seg.starts_with("S-1-") { "S-1-…" } else { seg }).collect::<Vec<_>>().join("\\");
+                    r.line(&format!("    Shell 項目 id 格式：{}", masked));
+                }
+                // 大小、時間、上層要和 Shell 一致
+                let mut diff = 0;
+                for t in sv {
+                    if let Some(i) = f.iter().find(|i| fastfm_core::rbin::r_name(&i.id) == fastfm_core::rbin::r_name(&t.id)) {
+                        if i.is_dir != t.is_dir || i.size != t.size {
+                            // Shell 把 .zip 當資料夾（沒有大小）；快速列表照實體檔案算
+                            r.line(&format!("    （資訊）{}：快速 dir={} size={:?}；Shell dir={} size={:?}", i.name, i.is_dir, i.size, t.is_dir, t.size));
+                        }
+                        if i.deleted != t.deleted || !same_dir(&i.original_parent, &t.original_parent) {
+                            diff += 1;
+                            if diff <= 3 {
+                                r.line(&format!("    差異：{} deleted {} vs {}，size {:?} vs {:?}，dir {} vs {}，parent {} vs {}", i.name, i.deleted, t.deleted, i.size, t.size, i.is_dir, t.is_dir, i.original_parent.display(), t.original_parent.display()));
+                            }
+                        }
+                    }
+                }
+                r.check(diff == 0, &format!("刪除時間、原位置都一致（差異 {} 筆）", diff));
+            }
+            _ => r.check(false, &format!("快速列表 {:?} / Shell {:?}", fast.as_ref().map(|v| v.len()), shell.as_ref().map(|v| v.len()).map_err(|e| e.to_string()))),
+        }
+        let t = Instant::now();
+        let l = bin.list();
+        let el = t.elapsed();
+        r.check(l.is_ok() && el < Duration::from_millis(200), &format!("SysBin.list()（FastFM 實際用的）{:?} 筆 {}", l.map(|v| v.len()), ms(el)));
+    }
     // 還原
     let n1 = format!("吳回收測試_還原_{}.txt", tag);
     let f1 = bdir.join(&n1);
@@ -500,4 +554,95 @@ mod tests {
         assert!(!d.path().join("report.txt").exists());
         assert_eq!(super::run(&d.path().join("selftest")), 2); // 不存在
     }
+}
+
+// ───────── 6. 命令列解析 ─────────
+fn t_args(r: &mut Rep, dir: &Path, _work: &Path) {
+    use crate::args::{classify, Target};
+    let desk = dir.parent().unwrap().display().to_string();
+    let cases: Vec<(String, &str)> = vec![
+        ("shell:Downloads".into(), "path"),
+        ("shell:Startup".into(), "path"),
+        ("shell:Desktop".into(), "path"),
+        ("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".into(), "pc"),
+        ("::{645FF040-5081-101B-9F08-00AA002F954E}".into(), "bin"),
+        ("::{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}".into(), "path"), // 桌面
+        ("::{088e3905-0323-4b02-9826-5d99428e115f}".into(), "path"), // 下載
+        ("::{21EC2020-3AEA-1069-A2DD-08002B30309D}".into(), "shell"), // 控制台
+        ("::{26EE0668-A00A-44D7-9371-BEB064C98683}".into(), "shell"), // 控制台（類別）
+        ("shell:ControlPanelFolder".into(), "shell"),
+        ("shell:NetworkPlacesFolder".into(), "shell"),
+        ("shell:Libraries".into(), "shell"),
+        ("shell:AppsFolder".into(), "shell"),
+        ("::{679f85cb-0220-4080-b29b-5540cc05aab6}".into(), "shell"), // 快速存取
+        (format!("file:///{}", desk.replace('\\', "/")), "path"),
+        (format!("\"{}\\\"", desk), "path"),
+    ];
+    for (raw, want) in cases {
+        let t = Instant::now();
+        let c = classify(&raw);
+        let got = match &c {
+            Target::Path(p) if p.as_os_str().is_empty() => "pc",
+            Target::Path(p) if p.to_string_lossy() == crate::platform::BIN_PATH => "bin",
+            Target::Path(p) if p.is_dir() => "path",
+            Target::Path(_) => "missing",
+            Target::Shell(_) => "shell",
+        };
+        r.check(got == want, &format!("{} → {:?}（{}）", raw, c, ms(t.elapsed())));
+    }
+    let a = crate::args::parse_args_from(["/select,".to_string(), format!("{}\\fastfm.exe", desk)]);
+    r.check(a.left.as_ref().map(|p| p.display().to_string()) == Some(desk.clone()) && a.select.as_deref() == Some("fastfm.exe"), &format!("/select, \"路徑\" → {:?} 選 {:?}", a.left, a.select));
+    let mut a = crate::args::parse_args_from([format!("{}\\selftest\\不存在\\更深", desk)]);
+    crate::args::resolve_open(&mut a);
+    r.check(a.left.as_deref() == Some(dir) && a.note.is_some(), &format!("不存在的路徑 → 開 {:?}，{:?}", a.left, a.note));
+    r.line(&format!("    轉交檔案總管會用：{}（這次沒有實際轉交）", crate::handoff::explorer_exe().display()));
+}
+
+// ───────── 7. 單一實例 ─────────
+fn t_ipc(r: &mut Rep, dir: &Path, _work: &Path) {
+    // 用測試專用的名稱，不會碰到使用者正在開的 FastFM
+    let name = format!(r"\\.\pipe\FastFM-selftest-{}", std::process::id());
+    let t = Instant::now();
+    let ok = crate::ipc::serve(&name);
+    r.check(ok, &format!("建立伺服器管道 {}（{}）", name, ms(t.elapsed())));
+    r.check(!crate::ipc::serve(&name), "第二個伺服器建立失敗（FILE_FLAG_FIRST_PIPE_INSTANCE，避免兩個都當伺服器）");
+    let _ = crate::ipc::take();
+    let req = crate::ipc::OpenReq { left: Some(dir.to_path_buf()), select: Some("report.txt".into()), note: None };
+    let mut times = vec![];
+    for _ in 0..20 {
+        let t = Instant::now();
+        let f = crate::ipc::forward(&name, &req);
+        times.push(t.elapsed());
+        if f != crate::ipc::Fwd::Sent {
+            r.check(false, &format!("forward {:?}", f));
+            return;
+        }
+    }
+    times.sort();
+    let got = crate::ipc::take();
+    r.check(got.len() == 20 && got.iter().all(|g| *g == req), &format!("同程序轉送 20 次全部收到 {} 筆，中位數 {}，最慢 {}", got.len(), ms(times[10]), ms(times[19])));
+    // 另一個程序轉送（模擬雙擊資料夾時新開的 fastfm.exe）
+    let exe = std::env::current_exe().unwrap();
+    let mut ptimes = vec![];
+    for _ in 0..5 {
+        let t = Instant::now();
+        let st = std::process::Command::new(&exe).arg("--selftest-forward").arg(&name).arg(dir).status();
+        ptimes.push(t.elapsed());
+        if !matches!(st.map(|s| s.code()), Ok(Some(0))) {
+            r.check(false, "子程序轉送失敗");
+            return;
+        }
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let got = crate::ipc::take();
+    ptimes.sort();
+    r.check(got.len() == 5, &format!("新程序啟動→轉送→結束：5 次收到 {} 筆，中位數 {}，最慢 {}", got.len(), ms(ptimes[2]), ms(ptimes[4])));
+    let none = crate::ipc::forward(&format!(r"\\.\pipe\FastFM-selftest-none-{}", std::process::id()), &req);
+    r.check(none == crate::ipc::Fwd::NoServer, &format!("沒有伺服器時回 NoServer：{:?}", none));
+}
+
+/// `--selftest-forward <管道> <路徑>`：子程序只做一次轉送
+pub fn forward_once(name: &str, path: &Path) -> i32 {
+    let req = crate::ipc::OpenReq { left: Some(path.to_path_buf()), select: None, note: None };
+    if crate::ipc::forward(name, &req) == crate::ipc::Fwd::Sent { 0 } else { 1 }
 }

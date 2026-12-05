@@ -289,6 +289,33 @@ mod imp {
         }
     }
 
+    /// Shell 位置（shell:名稱、::{CLSID}）對應的實體資料夾；沒有（控制台、手機…）回 None
+    pub fn shell_fs_path(name: &str) -> Option<PathBuf> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            let parse = |n: &str| -> Option<*mut ITEMIDLIST> {
+                let w: Vec<u16> = n.encode_utf16().chain(Some(0)).collect();
+                let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+                (SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None).is_ok() && !pidl.is_null()).then_some(pidl)
+            };
+            // 「下載」「文件」等 CLSID 掛在「本機」底下：::{CLSID} 解析不到就試 ::{本機}\::{CLSID}
+            let pidl = match parse(name) {
+                Some(p) => p,
+                None if name.starts_with("::") => parse(&format!("::{{20D04FE0-3AEA-1069-A2D8-08002B30309D}}\\{}", name))?,
+                None => return None,
+            };
+            let mut buf = [0u16; 32768];
+            let ok = SHGetPathFromIDListEx(pidl, &mut buf, GPFIDL_DEFAULT).as_bool();
+            CoTaskMemFree(Some(pidl as *const c_void));
+            if !ok {
+                return None;
+            }
+            let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
+            let p = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
+            (n > 0 && p.is_dir()).then_some(p)
+        }
+    }
+
     /// 列出原生右鍵選單的項目（文字, 動詞），只查詢不執行任何項目（自我測試用）
     pub fn shell_menu_items(paths: &[PathBuf], extended: bool) -> Result<Vec<(String, String)>, String> {
         use windows::Win32::UI::WindowsAndMessaging as wm;
@@ -448,6 +475,9 @@ mod imp {
     pub fn shell_menu(_p: &[PathBuf]) -> Result<(), String> {
         Err("只支援 Windows".into())
     }
+    pub fn shell_fs_path(_name: &str) -> Option<PathBuf> {
+        None
+    }
     pub fn shell_menu_items(_p: &[PathBuf], _e: bool) -> Result<Vec<(String, String)>, String> {
         Err("只有 Windows 有".into())
     }
@@ -517,6 +547,9 @@ pub fn style_window(dark: bool) {
 }
 pub fn shell_menu(p: &[PathBuf]) -> Result<(), String> {
     imp::shell_menu(p)
+}
+pub fn shell_fs_path(name: &str) -> Option<PathBuf> {
+    imp::shell_fs_path(name)
 }
 #[allow(dead_code)]
 pub fn shell_menu_items(p: &[PathBuf], extended: bool) -> Result<Vec<(String, String)>, String> {

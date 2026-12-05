@@ -122,6 +122,160 @@ pub fn is_enabled(reg: &dyn Registry, exe: &Path) -> bool {
     plan(exe).iter().all(|wr| reg.get(&wr.key, &wr.name).as_deref() == Some(wr.value.as_str()))
 }
 
+/// 目前登錄檔裡 FastFM 指向哪個 exe（不管是不是這一個）
+pub fn registered_exe(reg: &dyn Registry) -> Option<std::path::PathBuf> {
+    for cls in ["Directory", "Drive"] {
+        if let Some(cmd) = reg.get(&format!(r"Software\Classes\{}\shell\{}\command", cls, VERB), "") {
+            if let Some(p) = first_quoted(&cmd) {
+                return Some(p.into());
+            }
+        }
+    }
+    let k = format!(r"Software\Classes\CLSID\{}\shell\opennewwindow\command", WIN_E_CLSID);
+    reg.get(&k, "").and_then(|c| first_quoted(&c)).filter(|p| p.to_lowercase().contains("fastfm")).map(Into::into)
+}
+
+/// `"C:\x y\a.exe" "%1"` → `C:\x y\a.exe`；沒引號就取第一段
+fn first_quoted(cmd: &str) -> Option<String> {
+    let c = cmd.trim();
+    let p = if let Some(r) = c.strip_prefix('"') { r.split('"').next()? } else { c.split_whitespace().next()? };
+    (!p.is_empty()).then(|| p.to_string())
+}
+
+/// 是否有任何 FastFM 的接管痕跡（任何路徑）
+pub fn any_registration(reg: &dyn Registry) -> bool {
+    registered_exe(reg).is_some() || ["Directory", "Drive"].iter().any(|c| reg.get(&format!(r"Software\Classes\{}\shell", c), "").as_deref() == Some(VERB))
+}
+
+fn ci_eq(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+
+/// 登錄檔指向別的 exe 時回傳那個路徑（用來在啟動時提醒）
+pub fn registered_elsewhere(reg: &dyn Registry, exe: &Path) -> Option<std::path::PathBuf> {
+    registered_exe(reg).filter(|p| !ci_eq(p, exe))
+}
+
+/// 沒有備份檔時的保底還原：只拿掉 FastFM 自己的東西（verb 鍵、指向 FastFM 的 Win+E）
+pub fn disable_force(reg: &mut dyn Registry) -> Result<(), String> {
+    for cls in ["Directory", "Drive"] {
+        let base = format!(r"Software\Classes\{}\shell", cls);
+        if reg.get(&base, "").as_deref() == Some(VERB) {
+            reg.delete_value(&base, "")?;
+        }
+        let vk = format!(r"{}\{}", base, VERB);
+        let ck = format!(r"{}\command", vk);
+        for (k, n) in [(&ck, ""), (&vk, "")] {
+            if reg.get(k, n).is_some() {
+                reg.delete_value(k, n)?;
+            }
+        }
+        for k in [&ck, &vk] {
+            if reg.key_exists(k) && reg.key_is_empty(k) {
+                reg.delete_key(k)?;
+            }
+        }
+    }
+    let k = format!(r"Software\Classes\CLSID\{}\shell\opennewwindow\command", WIN_E_CLSID);
+    let ours = reg.get(&k, "").map(|c| c.to_lowercase().contains("fastfm")).unwrap_or(false);
+    if ours {
+        for n in ["", "DelegateExecute"] {
+            if reg.get(&k, n).is_some() {
+                reg.delete_value(&k, n)?;
+            }
+        }
+        // 由深到淺刪掉變空的鍵（HKCU 原本通常沒有這個 CLSID）
+        for key in key_chain(&k).into_iter().rev().take(4) {
+            if reg.key_exists(&key) && reg.key_is_empty(&key) {
+                reg.delete_key(&key)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 還原：有備份就完整寫回，沒有就用保底方式拿掉 FastFM 的設定；最後再確認沒有殘留
+pub fn disable_any(reg: &mut dyn Registry, backup_file: &Path) -> Result<&'static str, String> {
+    let how = if load_backup(backup_file).is_some() {
+        disable(reg, backup_file)?;
+        "backup"
+    } else {
+        "force"
+    };
+    disable_force(reg)?;
+    if any_registration(reg) {
+        return Err("還原後仍有 FastFM 的設定殘留".into());
+    }
+    Ok(how)
+}
+
+/// 不需要 FastFM 也能還原的 .reg 檔內容（雙擊匯入即可）。只動 HKEY_CURRENT_USER。
+pub fn restore_reg_script(b: Option<&Backup>) -> String {
+    fn q(s: &str) -> String {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+    let hk = |k: &str| format!(r"HKEY_CURRENT_USER\{}", k);
+    let mut out = String::from("Windows Registry Editor Version 5.00\r\n\r\n; 把 FastFM 設成預設檔案管理器之前的狀態寫回去（只動目前使用者 HKCU）\r\n\r\n");
+    let mut by_key: Vec<(String, Vec<(String, Option<String>)>)> = vec![];
+    match b {
+        Some(b) => {
+            for (k, n, v) in &b.values {
+                match by_key.iter_mut().find(|(x, _)| x == k) {
+                    Some((_, vs)) => vs.push((n.clone(), v.clone())),
+                    None => by_key.push((k.clone(), vec![(n.clone(), v.clone())])),
+                }
+            }
+        }
+        None => {
+            // 沒有備份：只把預設動作改回系統預設
+            for cls in ["Directory", "Drive"] {
+                by_key.push((format!(r"Software\Classes\{}\shell", cls), vec![(String::new(), None)]));
+            }
+        }
+    }
+    // 先刪 FastFM 的鍵，再寫回原值（寫回的鍵若被刪會自動重建）
+    let mut dels: Vec<String> = ["Directory", "Drive"].iter().map(|c| format!(r"Software\Classes\{}\shell\{}", c, VERB)).collect();
+    let clsid = format!(r"Software\Classes\CLSID\{}", WIN_E_CLSID);
+    let win_e_created = b.map(|b| b.created_keys.iter().filter(|k| k.to_lowercase().starts_with(&clsid.to_lowercase())).min_by_key(|k| k.len()).cloned());
+    match win_e_created {
+        Some(Some(k)) => dels.push(k),
+        Some(None) => {}
+        None => dels.push(format!(r"{}\shell\opennewwindow\command", clsid)),
+    }
+    for k in &dels {
+        out.push_str(&format!("[-{}]\r\n\r\n", hk(k)));
+    }
+    for (k, vs) in by_key {
+        // 這個鍵整個被刪了就不用再處理「刪除值」
+        let deleted = dels.iter().any(|d| k.to_lowercase() == d.to_lowercase() || k.to_lowercase().starts_with(&format!("{}\\", d.to_lowercase())));
+        let lines: Vec<String> = vs
+            .iter()
+            .filter(|(_, v)| v.is_some() || !deleted)
+            .map(|(n, v)| {
+                let name = if n.is_empty() { "@".to_string() } else { q(n) };
+                match v {
+                    Some(v) => format!("{}={}", name, q(v)),
+                    None => format!("{}=-", name),
+                }
+            })
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("[{}]\r\n{}\r\n\r\n", hk(&k), lines.join("\r\n")));
+    }
+    out
+}
+
+/// .reg 檔要存成 UTF-16LE（含 BOM），中文路徑才不會亂碼
+pub fn utf16le_bom(s: &str) -> Vec<u8> {
+    let mut v = vec![0xFF, 0xFE];
+    for c in s.encode_utf16() {
+        v.extend(c.to_le_bytes());
+    }
+    v
+}
+
 // ── 備份檔（簡單的 JSON，避免 core 依賴 serde）──
 mod serde_like {
     pub fn esc(s: &str) -> String {
@@ -340,4 +494,126 @@ mod tests {
         let e = Backup::default();
         assert_eq!(backup_from_json(&backup_to_json(&e)).unwrap(), e);
     }
+
+    /// 迷你 .reg 匯入器（只支援我們產生的語法），用來驗證還原檔
+    fn apply_reg(reg: &mut MemRegistry, text: &str) {
+        let pre = "hkey_current_user\\";
+        let mut cur: Option<String> = None;
+        let unq = |s: &str| -> String {
+            let b = s.trim().strip_prefix('"').unwrap().strip_suffix('"').unwrap();
+            let mut o = String::new();
+            let mut it = b.chars();
+            while let Some(c) = it.next() {
+                if c == '\\' {
+                    o.push(it.next().unwrap());
+                } else {
+                    o.push(c);
+                }
+            }
+            o
+        };
+        for line in text.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with(';') || line.starts_with("Windows Registry") {
+                continue;
+            }
+            if let Some(k) = line.strip_prefix("[-").and_then(|l| l.strip_suffix(']')) {
+                let k = k.to_lowercase();
+                let k = k.strip_prefix(pre).expect("只能是 HKCU").to_string();
+                let sub = format!("{}\\", k);
+                reg.keys.retain(|x, _| x != &k && !x.starts_with(&sub));
+                cur = None;
+            } else if let Some(k) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                let kl = k.to_lowercase();
+                assert!(kl.starts_with(pre), "只能寫 HKCU：{}", k);
+                let k = k[pre.len()..].to_string();
+                for c in key_chain(&k) {
+                    reg.keys.entry(c.to_lowercase()).or_default();
+                }
+                cur = Some(k);
+            } else {
+                let k = cur.clone().unwrap();
+                let (n, v) = line.split_at(line.find('=').unwrap());
+                let v = &v[1..];
+                let n = if n == "@" { String::new() } else { unq(n) };
+                if v == "-" {
+                    let _ = reg.delete_value(&k, &n);
+                } else {
+                    reg.set(&k, &n, &unq(v)).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reg_script_restores_without_fastfm() {
+        let d = tempfile::tempdir().unwrap();
+        let bf = d.path().join("b.json");
+        let mut reg = MemRegistry::default();
+        reg.set(r"Software\Classes\Directory\shell", "", "open").unwrap();
+        reg.set(r"Software\Classes\Directory\shell\cmd\command", "", "cmd.exe \"%V\"").unwrap();
+        reg.set(r"Software\Classes\Other", "x", "1").unwrap();
+        let before = reg.keys.clone();
+        let b = enable(&mut reg, &PathBuf::from(r"C:\Users\USER\Desktop\吳 工具\fastfm.exe"), &bf).unwrap();
+        let script = restore_reg_script(Some(&b));
+        assert!(!script.to_lowercase().contains("hkey_local_machine"));
+        let mut r2 = reg.clone();
+        apply_reg(&mut r2, &script);
+        // 我們新建的父鍵（Drive、CLSID）可能留下空鍵，其他內容要完全相同
+        let strip = |m: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>| -> Vec<(String, std::collections::BTreeMap<String, String>)> {
+            m.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        assert_eq!(strip(&r2.keys), strip(&before));
+        assert!(!any_registration(&r2));
+        assert!(!r2.key_exists(r"Software\Classes\Directory\shell\fastfm"));
+        // 沒有備份的版本也能把 FastFM 拿掉
+        let mut r3 = reg.clone();
+        apply_reg(&mut r3, &restore_reg_script(None));
+        assert!(!any_registration(&r3));
+        assert_eq!(r3.get(r"Software\Classes\Directory\shell\cmd\command", "").as_deref(), Some("cmd.exe \"%V\""));
+        let bytes = utf16le_bom("A吳");
+        assert_eq!(bytes, vec![0xFF, 0xFE, 0x41, 0x00, 0x33, 0x54]);
+    }
+
+    #[test]
+    fn registered_exe_and_force_restore() {
+        let d = tempfile::tempdir().unwrap();
+        let bf = d.path().join("b.json");
+        let mut reg = MemRegistry::default();
+        assert_eq!(registered_exe(&reg), None);
+        reg.set(r"Software\Classes\Directory\shell\cmd\command", "", "cmd.exe").unwrap();
+        let before = reg.keys.clone();
+        enable(&mut reg, &exe(), &bf).unwrap();
+        assert_eq!(registered_exe(&reg), Some(exe()));
+        assert_eq!(registered_elsewhere(&reg, &PathBuf::from(r"c:\users\user\desktop\FASTFM\fastfm.exe")), None, "大小寫不同視為同一個");
+        assert_eq!(registered_elsewhere(&reg, &PathBuf::from(r"D:\other\fastfm.exe")), Some(exe()));
+        // 備份檔被刪掉了：一鍵還原仍要成功（保底模式）
+        std::fs::remove_file(&bf).unwrap();
+        assert_eq!(disable_any(&mut reg, &bf).unwrap(), "force");
+        assert!(!any_registration(&reg));
+        assert_eq!(reg.get(r"Software\Classes\Directory\shell\cmd\command", "").as_deref(), Some("cmd.exe"));
+        let win_e = format!(r"Software\Classes\CLSID\{}", WIN_E_CLSID);
+        assert!(!reg.key_exists(&win_e));
+        let _ = before;
+        // 有備份：完整還原
+        let mut reg = MemRegistry::default();
+        reg.set(r"Software\Classes\Directory\shell", "", "open").unwrap();
+        let before = reg.keys.clone();
+        enable(&mut reg, &exe(), &bf).unwrap();
+        assert_eq!(disable_any(&mut reg, &bf).unwrap(), "backup");
+        assert_eq!(reg.keys, before);
+        // 別的程式的 Win+E 設定不能被保底還原刪掉
+        let mut reg = MemRegistry::default();
+        let k = format!(r"Software\Classes\CLSID\{}\shell\opennewwindow\command", WIN_E_CLSID);
+        reg.set(&k, "", r"C:\Tools\OtherFM.exe").unwrap();
+        disable_force(&mut reg).unwrap();
+        assert_eq!(reg.get(&k, "").as_deref(), Some(r"C:\Tools\OtherFM.exe"));
+    }
+
+    #[test]
+    fn plan_only_touches_hkcu_classes() {
+        for w in plan(&exe()) {
+            assert!(w.key.starts_with(r"Software\Classes\"), "{}", w.key);
+        }
+    }
+
 }

@@ -23,6 +23,8 @@ mod prevhost;
 mod idxsvc;
 mod elevated;
 mod selftest;
+mod handoff;
+mod ipc;
 
 use eframe::egui;
 
@@ -44,6 +46,9 @@ fn main() -> eframe::Result<()> {
         if a.len() == 3 && a[1] == "--selftest" {
             std::process::exit(selftest::run(std::path::Path::new(&a[2])));
         }
+        if a.len() == 4 && a[1] == "--selftest-forward" {
+            std::process::exit(selftest::forward_once(&a[2].to_string_lossy(), std::path::Path::new(&a[3])));
+        }
     }
     let args = args::parse_args();
     if let Some(cmd) = &args.default_fm {
@@ -51,6 +56,31 @@ fn main() -> eframe::Result<()> {
     }
     if let Some(job) = &args.elevated_op {
         std::process::exit(fastfm_core::elevate::run_helper(job));
+    }
+    let mut args = args;
+    // 控制台、手機等 FastFM 開不了的位置：交給檔案總管後結束
+    if let (Some(t), None) = (args.handoff.clone(), &args.left) {
+        match handoff::to_explorer(&t) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => args.note = Some(e),
+        }
+    }
+    // 單一實例：已經開著就請它開新視窗，自己馬上結束
+    if args.forwardable() {
+        let name = ipc::pipe_name();
+        let req = ipc::OpenReq::from_args(&args);
+        match ipc::forward(&name, &req) {
+            ipc::Fwd::Sent => std::process::exit(0),
+            ipc::Fwd::NoServer => {
+                if !ipc::serve(&name) {
+                    // 同時有另一個 FastFM 剛啟動並搶先當了伺服器：再交給它一次
+                    if ipc::forward(&name, &req) == ipc::Fwd::Sent {
+                        std::process::exit(0);
+                    }
+                }
+            }
+            ipc::Fwd::Failed(e) => log(&format!("ipc forward failed: {}", e)),
+        }
     }
     // 主視窗還原上次的位置與大小（邏輯像素；其他視窗由 App 還原）
     let st = settings::Settings::load();

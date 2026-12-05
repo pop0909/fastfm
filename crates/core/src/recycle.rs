@@ -132,20 +132,66 @@ mod sys {
 
     impl RecycleBin for SysBin {
         fn list(&self) -> Result<Vec<BinItem>, String> {
+            // Windows：直接讀 $I 檔（快），讀不到才走 Shell 列舉
+            #[cfg(windows)]
+            if let Some(v) = crate::rbin::list_fast() {
+                return Ok(v);
+            }
             let v = os_limited::list().map_err(|e| e.to_string())?;
             Ok(v.iter().map(to_item).collect())
         }
         fn restore(&self, items: &[BinItem]) -> Result<(), String> {
-            os_limited::restore_all(items.iter().map(to_trash)).map_err(|e| match e {
+            let items = resolve(items)?;
+            os_limited::restore_all(items).map_err(|e| match e {
                 trash::Error::RestoreCollision { path, .. } => format!("目的地已有同名項目：{}", path.display()),
                 e => e.to_string(),
             })
         }
         fn purge(&self, items: &[BinItem]) -> Result<(), String> {
-            os_limited::purge_all(items.iter().map(to_trash)).map_err(|e| e.to_string())
+            let items = resolve(items)?;
+            os_limited::purge_all(items).map_err(|e| e.to_string())
         }
     }
+
+    /// 快速列出的項目 id 是實體 $R 路徑；還原／永久刪除要用 Shell 的項目，依 $R 檔名對應回去。
+    /// 走 Shell 的慢速列表（自我測試比對用）
+    pub fn shell_list() -> Result<Vec<BinItem>, String> {
+        let v = os_limited::list().map_err(|e| e.to_string())?;
+        Ok(v.iter().map(to_item).collect())
+    }
+
+    #[cfg(windows)]
+    fn resolve(items: &[BinItem]) -> Result<Vec<TrashItem>, String> {
+        // Shell 的項目 id 就是實體 $R 路徑（實機確認：C:\$Recycle.Bin\<SID>\$Rxxxx.ext）→ 直接用，不必再列一次
+        if items.iter().all(|it| crate::rbin::is_bin_r_path(&it.id) && std::path::Path::new(&it.id).symlink_metadata().is_ok()) {
+            return Ok(items.iter().map(to_trash).collect());
+        }
+        let all = os_limited::list().map_err(|e| e.to_string())?;
+        let mut out = vec![];
+        for it in items {
+            let rn = crate::rbin::r_name(&it.id);
+            let hit = all.iter().find(|t| t.id == it.id).or_else(|| all.iter().find(|t| !rn.is_empty() && crate::rbin::r_name(&t.id) == rn));
+            match hit {
+                Some(t) => {
+                    let mut t = t.clone();
+                    // 「兩者都保留」時還原成新名稱
+                    t.name = it.name.clone().into();
+                    t.original_parent = it.original_parent.clone();
+                    out.push(t);
+                }
+                None => return Err(format!("資源回收筒內找不到「{}」（可能已被還原或清除）", it.name)),
+            }
+        }
+        Ok(out)
+    }
+    #[cfg(not(windows))]
+    fn resolve(items: &[BinItem]) -> Result<Vec<TrashItem>, String> {
+        Ok(items.iter().map(to_trash).collect())
+    }
 }
+
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+pub use sys::shell_list;
 
 #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
 impl RecycleBin for SysBin {
