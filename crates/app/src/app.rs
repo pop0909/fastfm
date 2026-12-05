@@ -5,7 +5,7 @@ use fastfm_core::undo::UndoRec;
 use std::collections::VecDeque;
 use crate::platform;
 use crate::preview::Preview;
-use crate::settings::{format_binding, format_shortcut, Binding, Cmd, PaneState, Settings, TabState, ThemeMode, ViewMode};
+use crate::settings::{format_binding, format_shortcut, Binding, Cmd, PaneState, Settings, TabState, ThemeMode, ViewMode, WindowState};
 use crate::testhook::rec;
 use crate::theme;
 use crate::thumbs::Thumbs;
@@ -187,6 +187,104 @@ enum SettingsPage {
     About,
 }
 
+/// 視窗位置（邏輯像素：egui 點 × 縮放）
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WinGeom {
+    /// 外框左上角
+    pub pos: Option<[f32; 2]>,
+    /// 內容區大小
+    pub size: Option<[f32; 2]>,
+    /// 內容區左上角（判斷分頁放到哪個視窗用，不存檔）
+    pub inner: Option<[f32; 2]>,
+}
+
+/// 額外的 FastFM 視窗（同一行程的 egui viewport）。繪製時和 App 的「目前視窗」欄位互換。
+pub struct WinState {
+    pub vid: u64,
+    pub panes: [Pane; 2],
+    pub active: usize,
+    pub dual: bool,
+    pane_rects: [Rect; 2],
+    preview: Preview,
+    focus_search: Option<usize>,
+    dragging_out: bool,
+    tab_switch: bool,
+    /// 建立時的位置（給 ViewportBuilder，之後不再變，避免和使用者拖曳互相拉扯）
+    init: WinGeom,
+    /// 目前位置（存設定用）
+    pub geom: WinGeom,
+    pub close: bool,
+}
+
+/// 視窗相關的請求：在所有視窗畫完後統一處理
+enum WinReq {
+    /// 新視窗（at：放開滑鼠的全域位置）
+    New { tab: Tab, at: Option<Pos2> },
+    /// 把 from 視窗的分頁移到 at 底下的視窗；沒有視窗就開新視窗
+    MoveTab { from: u64, pane: usize, idx: usize, at: Pos2 },
+    /// 結束整個程式（保留所有視窗，下次還原）
+    QuitAll,
+}
+
+fn pane_states(panes: &[Pane; 2]) -> Vec<PaneState> {
+    panes
+        .iter()
+        .map(|p| PaneState {
+            tabs: p.tabs.iter().map(|t| TabState { path: if t.mode == Mode::Search { t.search_root.clone() } else { t.path.clone() }, view: t.view_mode }).collect(),
+            active: p.active,
+        })
+        .collect()
+}
+
+/// 由設定建立一個窗格（over：命令列指定的路徑）
+fn make_pane(ctx: &egui::Context, s: &Settings, ps: Option<&PaneState>, over: Option<PathBuf>, right: bool) -> Pane {
+    let mut tabs = vec![];
+    let mut active = 0;
+    if let Some(ps) = ps {
+        for ts in &ps.tabs {
+            if usable(&ts.path) {
+                tabs.push(Tab::new(ts.path.clone(), ctx, s.show_hidden, ts.view));
+            }
+        }
+        active = ps.active.min(tabs.len().saturating_sub(1));
+    }
+    if let Some(p) = over {
+        if tabs.is_empty() {
+            tabs.push(Tab::new(p, ctx, s.show_hidden, s.default_view));
+        } else {
+            tabs[active].navigate(p, ctx);
+            tabs[active].back.clear();
+        }
+    }
+    if tabs.is_empty() {
+        let p = if right && cfg!(windows) { PathBuf::new() } else { home() };
+        tabs.push(Tab::new(p, ctx, s.show_hidden, s.default_view));
+    }
+    Pane::new(tabs, active)
+}
+
+impl WinState {
+    fn new(vid: u64, panes: [Pane; 2], active: usize, dual: bool, geom: WinGeom) -> WinState {
+        WinState {
+            vid,
+            panes,
+            active,
+            dual,
+            pane_rects: [Rect::NOTHING; 2],
+            preview: Preview::default(),
+            focus_search: None,
+            dragging_out: false,
+            tab_switch: false,
+            init: geom,
+            geom,
+            close: false,
+        }
+    }
+    fn tab_count(&self) -> usize {
+        self.panes[0].tabs.len() + if self.dual { self.panes[1].tabs.len() } else { 0 }
+    }
+}
+
 pub struct App {
     pub s: Settings,
     pub panes: [Pane; 2],
@@ -246,6 +344,18 @@ pub struct App {
     /// 提權執行器（測試時換成假的）
     pub elevator: Arc<dyn Elevator>,
     admin_ask: Option<AdminAsk>,
+    /// 其他視窗
+    pub wins: Vec<WinState>,
+    /// 正在繪製的視窗（0＝主視窗）
+    pub cur_win: u64,
+    next_vid: u64,
+    pub root_geom: WinGeom,
+    win_reqs: Vec<WinReq>,
+    /// 對話框與工具視窗顯示在哪個視窗（最後操作的那個）
+    pub dlg_win: u64,
+    quitting: bool,
+    /// 測試用：在主 viewport 裡畫這個子視窗
+    pub view_child: Option<u64>,
 }
 
 fn home() -> PathBuf {
@@ -276,33 +386,21 @@ impl App {
         if args.single {
             s.dual = false;
         }
-        let mk_pane = |idx: usize, over: Option<PathBuf>, s: &Settings| -> Pane {
-            let mut tabs = vec![];
-            let mut active = 0;
-            if let Some(ps) = s.panes.get(idx) {
-                for ts in &ps.tabs {
-                    if usable(&ts.path) {
-                        tabs.push(Tab::new(ts.path.clone(), ctx, s.show_hidden, ts.view));
-                    }
-                }
-                active = ps.active.min(tabs.len().saturating_sub(1));
+        let mut left = make_pane(ctx, &s, s.panes.first(), args.left.clone(), false);
+        let right = make_pane(ctx, &s, s.panes.get(1), args.right.clone(), true);
+        // 上次開著的其他視窗（命令列指定路徑時只開主視窗）
+        let restore = args.left.is_none() && args.search.is_none() && args.tool.is_none();
+        let mut wins = vec![];
+        if restore {
+            for (i, ws) in s.windows.iter().enumerate() {
+                let a = make_pane(ctx, &s, ws.panes.first(), None, false);
+                let b = make_pane(ctx, &s, ws.panes.get(1), None, true);
+                let geom = WinGeom { pos: ws.pos, size: ws.size, inner: None };
+                wins.push(WinState::new(i as u64 + 1, [a, b], if ws.dual { ws.active_pane.min(1) } else { 0 }, ws.dual, geom));
             }
-            if let Some(p) = over {
-                if tabs.is_empty() {
-                    tabs.push(Tab::new(p, ctx, s.show_hidden, s.default_view));
-                } else {
-                    tabs[active].navigate(p, ctx);
-                    tabs[active].back.clear();
-                }
-            }
-            if tabs.is_empty() {
-                let p = if idx == 1 && cfg!(windows) { PathBuf::new() } else { home() };
-                tabs.push(Tab::new(p, ctx, s.show_hidden, s.default_view));
-            }
-            Pane::new(tabs, active)
-        };
-        let mut left = mk_pane(0, args.left.clone(), &s);
-        let right = mk_pane(1, args.right.clone(), &s);
+        }
+        let next_vid = wins.len() as u64 + 1;
+        let root_geom = WinGeom { pos: s.main_pos, size: s.main_size, inner: None };
         left.tab_mut().pending_select = args.select.clone();
         let active = if s.dual { s.active_pane.min(1) } else { 0 };
         App {
@@ -368,6 +466,14 @@ impl App {
             job_start_paused: false,
             elevator: crate::elevated::default_elevator(),
             admin_ask: None,
+            wins,
+            cur_win: 0,
+            next_vid,
+            root_geom,
+            win_reqs: vec![],
+            dlg_win: 0,
+            quitting: false,
+            view_child: None,
             s,
         }
     }
@@ -920,6 +1026,13 @@ impl App {
                 }
             }
             Action::BinEmpty => self.confirm = Some(Confirm::EmptyBin { stage: 0 }),
+            Action::TabToNewWindow(i) => match self.panes[pi].take_tab(i, false) {
+                Some(tab) => {
+                    self.log_actions.push(format!("tab-to-new-window {}", i));
+                    self.win_reqs.push(WinReq::New { tab, at: None });
+                }
+                None => self.status = "窗格至少要保留一個分頁".into(),
+            },
             Action::Activate => self.active = pi,
             Action::OpenFile(p) => {
                 let zip_file = fastfm_core::archive::is_zip_name(&p) && p.is_file();
@@ -1173,7 +1286,15 @@ impl App {
             }
             Cmd::CloseTab => {
                 let a = self.panes[pi].active;
-                self.panes[pi].close_tab(a);
+                if self.cur_win != 0 && self.panes[pi].tabs.len() == 1 && !self.s.dual {
+                    // 子視窗的最後一個分頁：關掉這個視窗
+                    let v = self.cur_win;
+                    if let Some(w) = self.wins.iter_mut().find(|w| w.vid == v) {
+                        w.close = true;
+                    }
+                } else {
+                    self.panes[pi].close_tab(a);
+                }
             }
             Cmd::NextTab => {
                 let p = &mut self.panes[pi];
@@ -1212,6 +1333,14 @@ impl App {
             Cmd::ToggleNav => self.s.show_nav = !self.s.show_nav,
             Cmd::TogglePreview => self.s.show_preview = !self.s.show_preview,
             Cmd::Settings => self.show_settings = !self.show_settings,
+            Cmd::NewWindow => {
+                // 和檔案總管一樣：新視窗開在目前的資料夾
+                let t = self.panes[pi].tab();
+                let p = if t.mode == Mode::Search { t.search_root.clone() } else { t.path.clone() };
+                let (sh, v) = (self.s.show_hidden, t.view_mode);
+                let tab = Tab::new(p, ctx, sh, v);
+                self.win_reqs.push(WinReq::New { tab, at: None });
+            }
             Cmd::ViewDetails => self.tab().view_mode = ViewMode::Details,
             Cmd::ViewList => self.tab().view_mode = ViewMode::List,
             Cmd::ViewGrid => self.tab().view_mode = ViewMode::Grid,
@@ -1250,7 +1379,7 @@ impl App {
         let mut cmds: Vec<(Cmd, egui::KeyboardShortcut)> = Cmd::ALL.iter().filter_map(|&c| self.s.shortcut(c).map(|k| (c, k))).collect();
         let weight = |m: Modifiers| m.ctrl as u8 + m.command as u8 + m.shift as u8 + m.alt as u8;
         cmds.sort_by_key(|(_, k)| std::cmp::Reverse(weight(k.modifiers)));
-        let global = [Cmd::NewTab, Cmd::CloseTab, Cmd::NextTab, Cmd::PrevTab, Cmd::ReopenTab, Cmd::Search, Cmd::Address, Cmd::ToggleDual, Cmd::ToggleNav, Cmd::TogglePreview, Cmd::Settings, Cmd::Refresh];
+        let global = [Cmd::NewWindow, Cmd::NewTab, Cmd::CloseTab, Cmd::NextTab, Cmd::PrevTab, Cmd::ReopenTab, Cmd::Search, Cmd::Address, Cmd::ToggleDual, Cmd::ToggleNav, Cmd::TogglePreview, Cmd::Settings, Cmd::Refresh];
         let mut fired: Vec<Cmd> = vec![];
         if let Some(btn) = mouse {
             for c in Cmd::ALL {
@@ -1420,16 +1549,18 @@ impl App {
     }
 
     // ───────────── 設定儲存 ─────────────
-    fn sync_state(&mut self) {
-        self.s.panes = self
-            .panes
-            .iter()
-            .map(|p| PaneState {
-                tabs: p.tabs.iter().map(|t| TabState { path: if t.mode == Mode::Search { t.search_root.clone() } else { t.path.clone() }, view: t.view_mode }).collect(),
-                active: p.active,
-            })
-            .collect();
+    pub(crate) fn sync_state(&mut self) {
+        debug_assert_eq!(self.cur_win, 0, "只能在主視窗的狀態換回來時存設定");
+        self.s.panes = pane_states(&self.panes);
         self.s.active_pane = self.active;
+        self.s.main_pos = self.root_geom.pos;
+        self.s.main_size = self.root_geom.size;
+        self.s.windows = self
+            .wins
+            .iter()
+            .filter(|w| !w.close)
+            .map(|w| WindowState { panes: pane_states(&w.panes), active_pane: w.active, dual: w.dual, pos: w.geom.pos, size: w.geom.size })
+            .collect();
     }
 
     fn maybe_save(&mut self, force: bool) {
@@ -1530,30 +1661,32 @@ impl App {
     /// 每一格的完整 UI（eframe 與測試共用）
     pub fn ui(&mut self, ctx: &egui::Context) {
         self.apply_theme(ctx);
-        // 非文字框的焦點（按鈕等）一律放掉，讓方向鍵/Enter 操作清單
-        let no_windows = self.confirm.is_none() && !self.rename_tool.open && !self.dupes.open && !self.space.open && !self.show_settings;
-        if no_windows && !ctx.wants_keyboard_input() {
-            if let Some(id) = ctx.memory(|m| m.focused()) {
-                ctx.memory_mut(|m| m.surrender_focus(id));
-            }
-        }
-        // 1. 背景工作
+        self.cur_win = 0;
+        crate::pane::CUR_WIN.store(0, Ordering::Relaxed);
+        self.root_close(ctx);
+        self.track_geom(ctx, 0);
+        // 1. 背景工作（所有視窗的分頁）
         let sh = self.s.show_hidden;
-        for p in &mut self.panes {
+        let dg = GroupBy::from_code(self.s.group_by);
+        for p in self.panes.iter_mut().chain(self.wins.iter_mut().flat_map(|w| w.panes.iter_mut())) {
             for t in &mut p.tabs {
                 if t.show_hidden != sh {
                     t.show_hidden = sh;
                     t.mark_dirty();
                 }
+                // 設定的預設分組套用到沒有自己選過的分頁
+                if !t.group_explicit && t.group_by != dg {
+                    t.group_by = dg;
+                    t.collapsed.clear();
+                    t.mark_dirty();
+                }
                 t.poll();
             }
         }
-        self.preview.poll(ctx);
         self.dupes.poll();
         self.space.poll();
         self.poll_watch(ctx);
         self.poll_jobs(ctx);
-        self.folder_views();
         if let Some(rx) = &self.ops_rx {
             if let Ok(done) = rx.try_recv() {
                 self.ops_rx = None;
@@ -1563,7 +1696,7 @@ impl App {
                     self.dupes.remove_trashed(&done.trashed);
                 }
                 if let Some(s) = &done.select {
-                    for p in &mut self.panes {
+                    for p in self.panes.iter_mut().chain(self.wins.iter_mut().flat_map(|w| w.panes.iter_mut())) {
                         let t = p.tab_mut();
                         if done.refresh.first() == Some(&t.path) {
                             t.pending_select = Some(s.clone());
@@ -1581,6 +1714,7 @@ impl App {
                 if let Some((ws, pr)) = platform::memory() {
                     crate::log(&format!("mem_at_exit ws={} private={}", ws, pr));
                 }
+                self.quitting = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else {
                 ctx.request_repaint_after(Duration::from_millis(100));
@@ -1593,6 +1727,44 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
         }
+        self.update_mem();
+        self.update_watch(ctx);
+        // 圖示／縮圖／詳細資料欄位：丟掉捲走的請求、收下完成的結果（所有視窗共用快取）
+        self.thumbs.begin_frame(ctx);
+        self.props.begin_frame();
+
+        // 2. 主視窗（測試可以指定在主 viewport 裡畫某個子視窗）
+        match self.view_child.and_then(|v| self.win_index(v)) {
+            Some(k) => self.render_child(k, ctx),
+            None => self.window_ui(ctx),
+        }
+        // 3. 其他視窗（同一個行程、共用索引與快取）
+        self.child_windows(ctx);
+        self.apply_win_reqs(ctx);
+        self.maybe_save(false);
+    }
+
+    /// 一個視窗的內容；繪製子視窗時，它的狀態已換進 App 的欄位
+    fn window_ui(&mut self, ctx: &egui::Context) {
+        let root = self.cur_win == 0;
+        let modal = self.confirm.is_some() || self.conflict.is_some() || self.admin_ask.is_some() || self.show_settings || self.rename_tool.open || self.dupes.open || self.space.open;
+        // 對話框跟著最後操作的視窗；開著對話框時不搬家
+        if !modal && ctx.input(|i| i.pointer.any_pressed() || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))) {
+            self.dlg_win = self.cur_win;
+        }
+        if self.dlg_win != 0 && !self.wins.iter().any(|w| w.vid == self.dlg_win && !w.close) {
+            self.dlg_win = 0;
+        }
+        let show_dialogs = self.dlg_win == self.cur_win;
+        // 非文字框的焦點（按鈕等）一律放掉，讓方向鍵/Enter 操作清單
+        let no_windows = self.confirm.is_none() && !self.rename_tool.open && !self.dupes.open && !self.space.open && !self.show_settings;
+        if no_windows && !ctx.wants_keyboard_input() {
+            if let Some(id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+        }
+        self.preview.poll(ctx);
+        self.folder_views();
         if !self.s.dual {
             self.active = 0;
         }
@@ -1600,8 +1772,6 @@ impl App {
         // 2. 快捷鍵
         let mut actions: Vec<(usize, Action)> = vec![];
         self.handle_keys(ctx, &mut actions);
-        self.update_mem();
-        self.update_watch(ctx);
 
         // 3. 指令列
         self.command_bar(ctx, &mut actions);
@@ -1670,20 +1840,6 @@ impl App {
         }
 
         // 7. 窗格
-        // 圖示／縮圖／詳細資料欄位：丟掉捲走的請求、收下完成的結果
-        self.thumbs.begin_frame(ctx);
-        self.props.begin_frame();
-        // 設定的預設分組套用到沒有自己選過的分頁
-        let dg = GroupBy::from_code(self.s.group_by);
-        for p in &mut self.panes {
-            for t in &mut p.tabs {
-                if !t.group_explicit && t.group_by != dg {
-                    t.group_by = dg;
-                    t.collapsed.clear();
-                    t.mark_dirty();
-                }
-            }
-        }
         let index = Some(self.idx.handle()).filter(|h| h.is_ready());
         let fs = self.focus_search.take();
         egui::CentralPanel::default().frame(egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(6, 4))).show(ctx, |ui| {
@@ -1697,22 +1853,10 @@ impl App {
         self.tab_drag(ctx);
         self.external_drop(ctx);
 
-        // 8. 對話框與工具視窗
+        // 8. 對話框與工具視窗（只在最後操作的視窗）
         let mut reqs: Vec<ToolReq> = vec![];
-        if self.rename_tool.open {
-            let mut open = true;
-            egui::Window::new("批次改名").open(&mut open).default_size([720.0, 520.0]).show(ctx, |ui| self.rename_tool.ui(ui, &mut reqs));
-            self.rename_tool.open &= open;
-        }
-        if self.dupes.open {
-            let mut open = true;
-            egui::Window::new("重複檔檢查").open(&mut open).default_size([820.0, 560.0]).show(ctx, |ui| self.dupes.ui(ui, &mut reqs));
-            self.dupes.open &= open;
-        }
-        if self.space.open {
-            let mut open = true;
-            egui::Window::new("資料夾空間分析").open(&mut open).default_size([820.0, 560.0]).show(ctx, |ui| self.space.ui(ui, &mut reqs));
-            self.space.open &= open;
+        if show_dialogs {
+            self.tool_windows(ctx, &mut reqs);
         }
         for r in reqs {
             match r {
@@ -1725,16 +1869,19 @@ impl App {
                 }
             }
         }
-        if self.show_settings {
-            self.settings_window(ctx);
+        if show_dialogs {
+            if self.show_settings {
+                self.settings_window(ctx);
+            }
+            self.dialogs(ctx);
         }
-        self.dialogs(ctx);
 
         // 9. 預覽目標
         if self.s.show_preview {
             let t = self.panes[self.active].tab();
             let target = t.cursor_entry().filter(|_| !platform::is_virtual(&t.path) || t.mode == Mode::Search).map(|e| (e.path.to_path_buf(), e.is_dir));
-            self.preview.use_handlers = self.s.preview_handlers;
+            // 原生預覽處理常式掛在主視窗的 HWND 上：子視窗只用內建預覽
+            self.preview.use_handlers = self.s.preview_handlers && root;
             // 原生預覽視窗會蓋住 egui 的彈出選單與對話框：有東西蓋在上面時先藏起來
             self.preview.host.occluded = self.show_settings || self.confirm.is_some() || self.conflict.is_some() || self.admin_ask.is_some() || ctx.memory(|m| m.any_popup_open()) || egui::DragAndDrop::has_any_payload(ctx);
             self.preview.set_target(target, ctx);
@@ -1742,7 +1889,24 @@ impl App {
             // 預覽窗關閉時釋放預覽資源（圖片、動畫影格、播放器）
             self.preview.set_target(None, ctx);
         }
-        self.maybe_save(false);
+    }
+
+    fn tool_windows(&mut self, ctx: &egui::Context, reqs: &mut Vec<ToolReq>) {
+        if self.rename_tool.open {
+            let mut open = true;
+            egui::Window::new("批次改名").open(&mut open).default_size([720.0, 520.0]).show(ctx, |ui| self.rename_tool.ui(ui, reqs));
+            self.rename_tool.open &= open;
+        }
+        if self.dupes.open {
+            let mut open = true;
+            egui::Window::new("重複檔檢查").open(&mut open).default_size([820.0, 560.0]).show(ctx, |ui| self.dupes.ui(ui, reqs));
+            self.dupes.open &= open;
+        }
+        if self.space.open {
+            let mut open = true;
+            egui::Window::new("資料夾空間分析").open(&mut open).default_size([820.0, 560.0]).show(ctx, |ui| self.space.ui(ui, reqs));
+            self.space.open &= open;
+        }
     }
 
     fn drag_feedback(&mut self, ctx: &egui::Context) {
@@ -1826,7 +1990,17 @@ impl App {
     /// 分頁拖曳：同列換順序、拖到另一側窗格
     fn tab_drag(&mut self, ctx: &egui::Context) {
         let Some(pl) = egui::DragAndDrop::payload::<TabDrag>(ctx) else { return };
+        if pl.win != self.cur_win {
+            return;
+        }
         let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) else { return };
+        let outside = !ctx.screen_rect().contains(pos);
+        if outside {
+            // 拖到視窗外：放開就變成新視窗（或併到底下的另一個 FastFM 視窗）
+            egui::show_tooltip_at_pointer(ctx, egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("taboutl")), egui::Id::new("tabout"), |ui| {
+                ui.label(format!("{}  放開：移到新視窗／另一個視窗", ph::APP_WINDOW));
+            });
+        }
         let target = if self.s.dual && self.pane_rects[1].contains(pos) {
             Some(1)
         } else if self.pane_rects[0].contains(pos) {
@@ -1853,6 +2027,9 @@ impl App {
             egui::DragAndDrop::clear_payload(ctx);
             if let Some((tp, idx)) = drop_at {
                 self.move_tab(pl.pane, pl.idx, tp, idx);
+            } else if outside {
+                let at = self.global_pos(ctx, pos);
+                self.win_reqs.push(WinReq::MoveTab { from: self.cur_win, pane: pl.pane, idx: pl.idx, at });
             }
         }
     }
@@ -2174,6 +2351,21 @@ impl App {
                         }
                         self.space.open = true;
                         ui.close_menu();
+                    }
+                    ui.separator();
+                    let r = ui.button(format!("{}  新視窗\t{}", ph::APP_WINDOW, self.s.shortcut_text(Cmd::NewWindow)));
+                    rec(|| "menu.tools.newwin".into(), r.rect);
+                    if r.clicked() {
+                        self.run_cmd(Cmd::NewWindow, ui.ctx(), actions);
+                        ui.close_menu();
+                    }
+                    if !self.wins.is_empty() || self.cur_win != 0 {
+                        let r = ui.button(format!("{}  結束 FastFM（關閉所有視窗）", ph::SIGN_OUT));
+                        rec(|| "menu.tools.quitall".into(), r.rect);
+                        if r.clicked() {
+                            self.win_reqs.push(WinReq::QuitAll);
+                            ui.close_menu();
+                        }
                     }
                     ui.separator();
                     let st = self.idx.status();
@@ -2805,6 +2997,233 @@ impl App {
 impl crate::pane::Tab {
     pub fn addr_first_set(&mut self) {
         self.set_addr_first();
+    }
+}
+
+// ───────── 多視窗 ─────────
+impl App {
+    fn win_index(&self, vid: u64) -> Option<usize> {
+        self.wins.iter().position(|w| w.vid == vid)
+    }
+
+    /// 把第 k 個子視窗的狀態和 App 目前的欄位互換（換兩次就還原）
+    fn swap_win(&mut self, k: usize) {
+        let w = &mut self.wins[k];
+        std::mem::swap(&mut self.panes, &mut w.panes);
+        std::mem::swap(&mut self.active, &mut w.active);
+        std::mem::swap(&mut self.s.dual, &mut w.dual);
+        std::mem::swap(&mut self.pane_rects, &mut w.pane_rects);
+        std::mem::swap(&mut self.preview, &mut w.preview);
+        std::mem::swap(&mut self.focus_search, &mut w.focus_search);
+        std::mem::swap(&mut self.dragging_out, &mut w.dragging_out);
+        std::mem::swap(&mut self.tab_switch, &mut w.tab_switch);
+    }
+
+    /// 記下視窗位置與大小（邏輯像素）；最小化時不記
+    fn track_geom(&mut self, ctx: &egui::Context, vid: u64) {
+        let zoom = ctx.zoom_factor();
+        let (outer, inner, min) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect, i.viewport().minimized));
+        let ok = |r: &Option<Rect>| r.map_or(true, |r| r.min.x.is_finite() && r.min.y.is_finite() && r.width().is_finite() && r.height().is_finite());
+        if min == Some(true) || !ok(&outer) || !ok(&inner) {
+            return;
+        }
+        let slot = if vid == 0 {
+            &mut self.root_geom
+        } else {
+            match self.win_index(vid) {
+                Some(k) => &mut self.wins[k].geom,
+                None => return,
+            }
+        };
+        if let Some(r) = outer {
+            slot.pos = Some([r.min.x * zoom, r.min.y * zoom]);
+        }
+        if let Some(r) = inner {
+            slot.size = Some([r.width() * zoom, r.height() * zoom]);
+            slot.inner = Some([r.min.x * zoom, r.min.y * zoom]);
+        }
+    }
+
+    /// 視窗內座標 → 螢幕座標（邏輯像素）
+    fn global_pos(&self, ctx: &egui::Context, local: Pos2) -> Pos2 {
+        let zoom = ctx.zoom_factor();
+        let o = ctx.input(|i| i.viewport().inner_rect).map(|r| r.min).unwrap_or(Pos2::ZERO);
+        Pos2::new((o.x + local.x) * zoom, (o.y + local.y) * zoom)
+    }
+
+    /// 關主視窗時，若還有其他視窗：主視窗接手其中一個的內容，程式繼續執行
+    fn root_close(&mut self, ctx: &egui::Context) {
+        if self.quitting || !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        let Some(k) = self.wins.iter().position(|w| !w.close) else { return };
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        self.swap_win(k);
+        let g = self.wins[k].geom;
+        self.wins[k].close = true;
+        self.root_geom = g;
+        let zoom = ctx.zoom_factor();
+        if let Some(p) = g.pos {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(p[0] / zoom, p[1] / zoom)));
+        }
+        if let Some(sz) = g.size {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(sz[0] / zoom, sz[1] / zoom)));
+        }
+        self.log_actions.push("root-close-promote".into());
+        crate::log("window: 主視窗關閉，改由另一個視窗接手");
+    }
+
+    fn child_viewport_id(vid: u64) -> egui::ViewportId {
+        egui::ViewportId::from_hash_of(("fastfm-win", vid))
+    }
+
+    /// 畫其他視窗（測試環境沒有原生視窗：只保留狀態不畫）
+    fn child_windows(&mut self, ctx: &egui::Context) {
+        if ctx.embed_viewports() {
+            return;
+        }
+        let zoom = ctx.zoom_factor();
+        let title = window_title();
+        for k in 0..self.wins.len() {
+            if self.wins[k].close {
+                continue;
+            }
+            let w = &self.wins[k];
+            let vid = w.vid;
+            let mut b = egui::ViewportBuilder::default().with_title(title.clone()).with_min_inner_size([640.0, 400.0]).with_drag_and_drop(true);
+            let sz = w.init.size.unwrap_or([1100.0, 700.0]);
+            b = b.with_inner_size([sz[0] / zoom, sz[1] / zoom]);
+            if let Some(p) = w.init.pos {
+                b = b.with_position([p[0] / zoom, p[1] / zoom]);
+            }
+            ctx.show_viewport_immediate(Self::child_viewport_id(vid), b, |cctx, _class| {
+                if cctx.input(|i| i.viewport().close_requested()) {
+                    self.wins[k].close = true;
+                    self.log_actions.push(format!("win-close {}", vid));
+                    return;
+                }
+                self.track_geom(cctx, vid);
+                self.render_child(k, cctx);
+            });
+        }
+    }
+
+    fn render_child(&mut self, k: usize, ctx: &egui::Context) {
+        let vid = self.wins[k].vid;
+        self.swap_win(k);
+        self.cur_win = vid;
+        crate::pane::CUR_WIN.store(vid, Ordering::Relaxed);
+        self.window_ui(ctx);
+        self.swap_win(k);
+        self.cur_win = 0;
+        crate::pane::CUR_WIN.store(0, Ordering::Relaxed);
+    }
+
+    fn apply_win_reqs(&mut self, ctx: &egui::Context) {
+        for r in std::mem::take(&mut self.win_reqs) {
+            match r {
+                WinReq::New { tab, at } => self.open_window(tab, at, ctx),
+                WinReq::MoveTab { from, pane, idx, at } => self.move_tab_to_window(from, pane, idx, at, ctx),
+                WinReq::QuitAll => {
+                    // 所有視窗都存起來，下次開啟時還原
+                    self.quitting = true;
+                    self.maybe_save(true);
+                    self.log_actions.push("quit-all".into());
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+                }
+            }
+        }
+        if self.wins.iter().any(|w| w.close) {
+            self.wins.retain(|w| !w.close);
+        }
+    }
+
+    /// 開新視窗（at：放開分頁的螢幕位置，邏輯像素）
+    fn open_window(&mut self, tab: Tab, at: Option<Pos2>, ctx: &egui::Context) {
+        let vid = self.next_vid;
+        self.next_vid += 1;
+        let right = Tab::new(if cfg!(windows) { PathBuf::new() } else { home() }, ctx, self.s.show_hidden, self.s.default_view);
+        let size = self.root_geom.size.map(|s| [s[0].min(1400.0), s[1].min(900.0)]).unwrap_or([1100.0, 700.0]);
+        let pos = match at {
+            // 分頁放開的位置大約落在新視窗的分頁列上
+            Some(p) => Some([p.x - 120.0, p.y - 20.0]),
+            None => {
+                let n = self.wins.len() as f32 + 1.0;
+                self.root_geom.pos.map(|p| [p[0] + 36.0 * n, p[1] + 36.0 * n])
+            }
+        };
+        let geom = WinGeom { pos, size: Some(size), inner: None };
+        self.wins.push(WinState::new(vid, [Pane::new(vec![tab], 0), Pane::new(vec![right], 0)], 0, false, geom));
+        self.dlg_win = vid;
+        self.status = format!("已開新視窗（共 {} 個）", self.wins.len() + 1);
+        self.log_actions.push(format!("win-new {}", vid));
+        crate::log(&format!("window: new {} at {:?}", vid, pos));
+    }
+
+    /// 找螢幕位置底下的 FastFM 視窗（不含 except）
+    fn window_at(&self, at: Pos2, except: u64) -> Option<u64> {
+        let hit = |g: &WinGeom| match (g.inner, g.size) {
+            (Some(o), Some(s)) => at.x >= o[0] && at.y >= o[1] && at.x < o[0] + s[0] && at.y < o[1] + s[1],
+            _ => false,
+        };
+        if except != 0 && hit(&self.root_geom) {
+            return Some(0);
+        }
+        self.wins.iter().find(|w| !w.close && w.vid != except && hit(&w.geom)).map(|w| w.vid)
+    }
+
+    /// 分頁拖到視窗外放開：併到底下的視窗，沒有就開新視窗
+    fn move_tab_to_window(&mut self, from: u64, pane: usize, idx: usize, at: Pos2, ctx: &egui::Context) {
+        let target = self.window_at(at, from);
+        let src_k = if from == 0 { None } else { self.win_index(from) };
+        if from != 0 && src_k.is_none() {
+            return;
+        }
+        // 只剩一個分頁的子視窗可以整個併過去（視窗跟著關掉）；其他情況窗格至少留一個分頁
+        let (lone, src_tabs) = match src_k {
+            None => (false, self.panes[pane].tabs.len()),
+            Some(k) => (self.wins[k].tab_count() == 1, self.wins[k].panes[pane].tabs.len()),
+        };
+        if src_tabs <= 1 && !(lone && target.is_some()) {
+            self.status = if lone { "這個視窗只有一個分頁：拖到另一個視窗上才能合併".into() } else { "窗格至少要保留一個分頁".into() };
+            return;
+        }
+        let tab = match src_k {
+            None => self.panes[pane].take_tab(idx, false),
+            Some(k) => self.wins[k].panes[pane].take_tab(idx, lone),
+        };
+        let Some(tab) = tab else { return };
+        if lone {
+            if let Some(k) = src_k {
+                self.wins[k].close = true;
+            }
+        }
+        match target {
+            None => self.open_window(tab, Some(at), ctx),
+            Some(t) => {
+                let zoom = ctx.zoom_factor();
+                let (panes, active, dual, rects, g) = if t == 0 {
+                    (&mut self.panes, &mut self.active, self.s.dual, self.pane_rects, self.root_geom)
+                } else {
+                    let k = self.win_index(t).unwrap();
+                    let w = &mut self.wins[k];
+                    (&mut w.panes, &mut w.active, w.dual, w.pane_rects, w.geom)
+                };
+                let o = g.inner.unwrap_or([0.0, 0.0]);
+                let local = Pos2::new((at.x - o[0]) / zoom, (at.y - o[1]) / zoom);
+                let tp = if dual && rects[1].contains(local) { 1 } else if rects[0].contains(local) { 0 } else if dual { *active } else { 0 };
+                let ti = if panes[tp].strip_rect.expand2(Vec2::new(0.0, 6.0)).contains(local) { panes[tp].insert_index(local.x) } else { panes[tp].tabs.len() };
+                let ti = ti.min(panes[tp].tabs.len());
+                panes[tp].tabs.insert(ti, tab);
+                panes[tp].active = ti;
+                *active = tp;
+                let id = if t == 0 { egui::ViewportId::ROOT } else { Self::child_viewport_id(t) };
+                ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
+                self.dlg_win = t;
+                self.status = "已把分頁移到另一個視窗".into();
+                self.log_actions.push(format!("tab-to-window {}", t));
+            }
+        }
     }
 }
 

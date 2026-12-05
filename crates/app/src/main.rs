@@ -45,12 +45,18 @@ fn main() -> eframe::Result<()> {
     if let Some(job) = &args.elevated_op {
         std::process::exit(fastfm_core::elevate::run_helper(job));
     }
+    // 主視窗還原上次的位置與大小（邏輯像素；其他視窗由 App 還原）
+    let st = settings::Settings::load();
+    let mut vp = egui::ViewportBuilder::default()
+        .with_inner_size(st.main_size.unwrap_or([1280.0, 760.0]))
+        .with_min_inner_size([640.0, 400.0])
+        .with_title(app::window_title())
+        .with_drag_and_drop(true);
+    if let Some(p) = st.main_pos {
+        vp = vp.with_position(p);
+    }
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 760.0])
-            .with_min_inner_size([640.0, 400.0])
-            .with_title(app::window_title())
-            .with_drag_and_drop(true),
+        viewport: vp,
         renderer: eframe::Renderer::Glow,
         vsync: true,
         multisampling: 0,

@@ -132,6 +132,32 @@ pub struct Settings {
     pub index_excludes: Vec<String>,
     /// 以系統管理員執行時使用 NTFS 主檔案表與 USN Journal
     pub index_mft: bool,
+    /// 主視窗位置與內部大小（邏輯像素）
+    pub main_pos: Option<[f32; 2]>,
+    pub main_size: Option<[f32; 2]>,
+    /// 其他 FastFM 視窗（同一行程）的分頁與位置
+    pub windows: Vec<WindowState>,
+}
+
+/// 一個額外視窗的狀態
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct WindowState {
+    pub panes: Vec<PaneState>,
+    pub active_pane: usize,
+    pub dual: bool,
+    pub pos: Option<[f32; 2]>,
+    pub size: Option<[f32; 2]>,
+}
+
+/// 視窗大小的合理範圍（避免存到 0 或超大）
+pub fn sane_size(s: Option<[f32; 2]>) -> Option<[f32; 2]> {
+    s.filter(|v| v[0].is_finite() && v[1].is_finite()).map(|v| [v[0].clamp(640.0, 7680.0), v[1].clamp(400.0, 4320.0)])
+}
+
+/// 位置：拿掉不合理的值（NaN、離得太遠）
+pub fn sane_pos(p: Option<[f32; 2]>) -> Option<[f32; 2]> {
+    p.filter(|v| v[0].is_finite() && v[1].is_finite() && v[0].abs() < 20000.0 && v[1].abs() < 20000.0)
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -178,6 +204,9 @@ impl Default for Settings {
             folder_views: BTreeMap::new(),
             shell_icons: true,
             group_by: 0,
+            main_pos: None,
+            main_size: None,
+            windows: vec![],
             preview_handlers: true,
             index_enabled: true,
             index_lazy: false,
@@ -207,6 +236,14 @@ impl Settings {
         s.preview_width = s.preview_width.clamp(180.0, 900.0);
         s.icon_size = s.icon_size.clamp(32.0, 256.0);
         s.group_by = s.group_by.min(4);
+        s.main_pos = sane_pos(s.main_pos);
+        s.main_size = sane_size(s.main_size);
+        s.windows.retain(|w| !w.panes.is_empty() && w.panes.iter().any(|p| !p.tabs.is_empty()));
+        s.windows.truncate(16);
+        for w in &mut s.windows {
+            w.pos = sane_pos(w.pos);
+            w.size = sane_size(w.size);
+        }
         s.columns.extras.retain(|c| (10..=17).contains(c));
         s.columns.extras.dedup();
         for w in s.columns.w_extra.iter_mut() {
@@ -274,10 +311,11 @@ pub enum Cmd {
     Undo,
     ToggleHidden,
     ToggleExt,
+    NewWindow,
 }
 
 impl Cmd {
-    pub const ALL: [Cmd; 31] = [
+    pub const ALL: [Cmd; 32] = [
         Cmd::NewTab,
         Cmd::CloseTab,
         Cmd::NextTab,
@@ -309,6 +347,7 @@ impl Cmd {
         Cmd::Undo,
         Cmd::ToggleHidden,
         Cmd::ToggleExt,
+        Cmd::NewWindow,
     ];
     pub fn id(&self) -> &'static str {
         match self {
@@ -343,6 +382,7 @@ impl Cmd {
             Cmd::Undo => "undo",
             Cmd::ToggleHidden => "toggle_hidden",
             Cmd::ToggleExt => "toggle_ext",
+            Cmd::NewWindow => "new_window",
         }
     }
     pub fn label(&self) -> &'static str {
@@ -378,6 +418,7 @@ impl Cmd {
             Cmd::Undo => "復原（移動／重新命名／新資料夾）",
             Cmd::ToggleHidden => "顯示／隱藏隱藏的項目",
             Cmd::ToggleExt => "顯示／隱藏副檔名",
+            Cmd::NewWindow => "新視窗",
         }
     }
     pub fn default_key(&self) -> &'static str {
@@ -413,6 +454,7 @@ impl Cmd {
             Cmd::Undo => "Ctrl+Z",
             Cmd::ToggleHidden => "Ctrl+H",
             Cmd::ToggleExt => "Ctrl+Shift+H",
+            Cmd::NewWindow => "Ctrl+N",
         }
     }
 }
@@ -507,5 +549,35 @@ mod tests {
         let partial: Settings = serde_json::from_str(r#"{"dual":false}"#).unwrap();
         assert!(!partial.dual);
         assert_eq!(partial.row_height, 28.0);
+    }
+
+    #[test]
+    fn windows_state_roundtrip_and_sanitize() {
+        let mut s = Settings::default();
+        let tab = |p: &str| TabState { path: PathBuf::from(p), view: ViewMode::Details };
+        s.main_pos = Some([100.0, 50.0]);
+        s.main_size = Some([1280.0, 760.0]);
+        s.windows = vec![
+            WindowState { panes: vec![PaneState { tabs: vec![tab("/a"), tab("/b")], active: 1 }], active_pane: 0, dual: false, pos: Some([-1200.0, 30.0]), size: Some([900.0, 600.0]) },
+            WindowState { panes: vec![PaneState { tabs: vec![], active: 0 }], ..Default::default() },
+            WindowState { panes: vec![PaneState { tabs: vec![tab("/c")], active: 0 }], pos: Some([f32::NAN, 0.0]), size: Some([10.0, 99999.0]), ..Default::default() },
+        ];
+        // NaN 不能寫進 JSON：先檢查 sanitize，再做存讀
+        let c = Settings::sanitize(s.clone());
+        s.windows[2].pos = None;
+        let j = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.windows.len(), 3);
+        assert_eq!(back.windows[0], s.windows[0]);
+        assert_eq!(c.windows.len(), 2, "沒有分頁的視窗不還原");
+        assert_eq!(c.windows[0].pos, Some([-1200.0, 30.0]), "負座標＝左邊的螢幕，要保留");
+        assert_eq!(c.windows[0].panes[0].active, 1);
+        assert_eq!(c.windows[1].pos, None);
+        assert_eq!(c.windows[1].size, Some([640.0, 4320.0]));
+        assert_eq!(c.main_size, Some([1280.0, 760.0]));
+        // 舊設定檔沒有 windows 欄位
+        let old: Settings = serde_json::from_str(r#"{"dual":true}"#).unwrap();
+        assert!(old.windows.is_empty() && old.main_pos.is_none());
+        assert_eq!(parse_shortcut(Cmd::NewWindow.default_key()).map(|k| k.logical_key), Some(Key::N));
     }
 }

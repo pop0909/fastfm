@@ -49,7 +49,12 @@ pub const SEARCH_LIMIT: usize = 100_000;
 pub struct TabDrag {
     pub pane: usize,
     pub idx: usize,
+    /// 來源視窗（0＝主視窗）
+    pub win: u64,
 }
+
+/// 正在繪製的視窗（0＝主視窗）；分頁拖曳時記下來源視窗
+pub static CUR_WIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// 搜尋篩選的輸入欄位（文字形式，套用時才解析）
 #[derive(Default, Clone)]
@@ -122,6 +127,8 @@ pub enum Action {
     BinPurge,
     /// 清空資源回收筒（二次確認）
     BinEmpty,
+    /// 把這個窗格的第 n 個分頁移到新視窗
+    TabToNewWindow(usize),
 }
 
 struct Restore {
@@ -2026,6 +2033,17 @@ impl Pane {
     pub fn tab_mut(&mut self) -> &mut Tab {
         &mut self.tabs[self.active]
     }
+    /// 取出分頁（移到別的視窗）；allow_last：可以取出最後一個（窗格之後要跟著關掉）
+    pub fn take_tab(&mut self, i: usize, allow_last: bool) -> Option<Tab> {
+        if i >= self.tabs.len() || (self.tabs.len() <= 1 && !allow_last) {
+            return None;
+        }
+        let t = self.tabs.remove(i);
+        if !self.tabs.is_empty() && (self.active >= self.tabs.len() || self.active > i) {
+            self.active = self.active.saturating_sub(1).min(self.tabs.len() - 1);
+        }
+        Some(t)
+    }
     pub fn close_tab(&mut self, i: usize) {
         if self.tabs.len() > 1 && i < self.tabs.len() {
             let t = self.tabs.remove(i);
@@ -2060,7 +2078,7 @@ impl Pane {
                 rec(|| format!("p{}.tab.{}", pid, i), r);
                 self.tab_rects.push(r);
                 if resp.drag_started() {
-                    egui::DragAndDrop::set_payload(ui.ctx(), TabDrag { pane: pid, idx: i });
+                    egui::DragAndDrop::set_payload(ui.ctx(), TabDrag { pane: pid, idx: i, win: CUR_WIN.load(std::sync::atomic::Ordering::Relaxed) });
                 }
                 let active = i == self.active;
                 let p = ui.painter();
@@ -2090,9 +2108,21 @@ impl Pane {
                     self.active = i;
                     actions.push(Action::Activate);
                 }
-                if !dragging_tab {
-                    resp.on_hover_text(self.tabs[i].path.display().to_string());
-                }
+                let resp = if !dragging_tab { resp.on_hover_text(self.tabs[i].path.display().to_string()) } else { resp };
+                resp.context_menu(|ui| {
+                    let r = ui.button(format!("{}  移到新視窗", ph::APP_WINDOW));
+                    rec(|| format!("tabmenu.{}.newwin", pid), r.rect);
+                    if r.clicked() {
+                        actions.push(Action::TabToNewWindow(i));
+                        ui.close_menu();
+                    }
+                    let r = ui.add_enabled(self.tabs.len() > 1, egui::Button::new(format!("{}  關閉分頁", ph::X)));
+                    rec(|| format!("tabmenu.{}.close", pid), r.rect);
+                    if r.clicked() {
+                        close = Some(i);
+                        ui.close_menu();
+                    }
+                });
             }
             let plus = ui.add(egui::Button::new(ph::PLUS).frame(false).min_size(Vec2::new(30.0, 28.0))).on_hover_text(format!("新增分頁 ({})", s.shortcut_text(crate::settings::Cmd::NewTab)));
             rec(|| format!("p{}.newtab", pid), plus.rect);

@@ -1753,3 +1753,153 @@ fn admin_prompt_rename_new_folder_trash_and_run_as_admin_menu() {
     std::env::remove_var("XDG_DATA_HOME");
     set_mode(&prot, 0o755);
 }
+
+// ───────── 多視窗 ─────────
+
+fn two_tabs(h: &mut H) {
+    h.click("p0.newtab");
+    h.dclick("p0.item.aaa_dir");
+    h.settle();
+    assert_eq!(h.app.panes[0].tabs.len(), 2);
+}
+
+#[test]
+fn multiwindow_ctrl_n_tab_menu_and_restore() {
+    let d = data();
+    let r = tempfile::tempdir().unwrap();
+    let mut h = H::new(d.path(), r.path());
+    // Ctrl+N：新視窗開在目前資料夾
+    h.keym(CTRL, Key::N);
+    h.settle();
+    assert_eq!(h.app.wins.len(), 1, "{:?}", h.app.log_actions);
+    assert_eq!(h.app.wins[0].panes[0].tabs[0].path, d.path());
+    assert_eq!(h.app.panes[0].tabs.len(), 1, "主視窗的分頁不動");
+    // 分頁右鍵「移到新視窗」
+    two_tabs(&mut h);
+    h.rclick("p0.tab.1");
+    h.click("tabmenu.0.newwin");
+    h.settle();
+    assert_eq!(h.app.wins.len(), 2);
+    assert_eq!(h.app.panes[0].tabs.len(), 1);
+    assert!(h.app.wins[1].panes[0].tabs[0].path.ends_with("aaa_dir"));
+    assert!(h.app.log_actions.iter().any(|a| a == "tab-to-new-window 1"), "{:?}", h.app.log_actions);
+    // 唯一的分頁不能移走
+    h.rclick("p0.tab.0");
+    h.click("tabmenu.0.newwin");
+    h.settle();
+    assert_eq!(h.app.wins.len(), 2);
+    assert!(h.app.status.contains("至少要保留一個分頁"), "{}", h.app.status);
+    // 工具選單也有「新視窗」
+    h.click("cmd.tools");
+    h.click("menu.tools.newwin");
+    h.settle();
+    assert_eq!(h.app.wins.len(), 3);
+    h.app.wins[2].close = true;
+    h.frame(vec![]);
+    assert_eq!(h.app.wins.len(), 2, "關掉的視窗移除");
+    // 存設定 → 重新開啟會還原每個視窗
+    h.app.wins[1].geom = crate::app::WinGeom { pos: Some([300.0, 200.0]), size: Some([900.0, 640.0]), inner: None };
+    h.app.sync_state();
+    let s = h.app.s.clone();
+    assert_eq!(s.windows.len(), 2);
+    assert_eq!(s.windows[1].pos, Some([300.0, 200.0]));
+    assert!(s.windows[1].panes[0].tabs[0].path.ends_with("aaa_dir"));
+    let ctx = egui::Context::default();
+    let app2 = App::with_ctx(&ctx, Args::default(), s.clone(), false);
+    assert_eq!(app2.wins.len(), 2);
+    assert!(app2.wins[1].panes[0].tabs[0].path.ends_with("aaa_dir"));
+    assert_eq!(app2.wins[1].geom.size, Some([900.0, 640.0]));
+    assert_eq!(app2.panes[0].tabs[0].path, d.path());
+    // 命令列指定資料夾時只開主視窗
+    let app3 = App::with_ctx(&ctx, Args { left: Some(r.path().to_path_buf()), ..Default::default() }, s, false);
+    assert!(app3.wins.is_empty());
+}
+
+#[test]
+fn multiwindow_drag_tab_out_merge_back_and_close_root() {
+    let d = data();
+    let r = tempfile::tempdir().unwrap();
+    let mut h = H::new(d.path(), r.path());
+    let z = h.ctx.zoom_factor();
+    // 分頁拖到視窗外放開 → 新視窗
+    two_tabs(&mut h);
+    let t1 = h.rect("p0.tab.1");
+    h.drag(t1.center(), Pos2::new(1500.0, 40.0));
+    h.settle();
+    assert_eq!(h.app.wins.len(), 1, "{:?} {}", h.app.log_actions, h.app.status);
+    assert_eq!(h.app.panes[0].tabs.len(), 1);
+    assert!(h.app.wins[0].panes[0].tabs[0].path.ends_with("aaa_dir"));
+    let vid = h.app.wins[0].vid;
+    assert_eq!(h.app.wins[0].geom.pos, Some([1500.0 * z - 120.0, 40.0 * z - 20.0]), "新視窗開在放開的位置");
+    // 再拖一個分頁到那個視窗上 → 併進去，不再開新視窗
+    h.app.wins[0].geom = crate::app::WinGeom { pos: Some([1440.0 * z, 0.0]), size: Some([1600.0, 900.0]), inner: Some([1450.0 * z, 0.0]) };
+    two_tabs(&mut h);
+    let t1 = h.rect("p0.tab.1");
+    h.drag(t1.center(), Pos2::new(1500.0, 40.0));
+    h.settle();
+    assert_eq!(h.app.wins.len(), 1);
+    assert_eq!(h.app.wins[0].panes[0].tabs.len(), 2);
+    assert!(h.app.log_actions.iter().any(|a| a == &format!("tab-to-window {}", vid)), "{:?}", h.app.log_actions);
+    // 在子視窗裡操作：把分頁拖回主視窗
+    h.app.root_geom = crate::app::WinGeom { pos: Some([-2500.0, 0.0]), size: Some([2400.0, 2000.0]), inner: Some([-2500.0, 0.0]) };
+    h.app.view_child = Some(vid);
+    h.settle();
+    assert_eq!(h.app.panes[0].tabs.len(), 1);
+    assert!(testhook::get("p0.tab.1").is_some(), "主 viewport 現在畫的是子視窗（兩個分頁）");
+    let t0 = h.rect("p0.tab.0");
+    h.drag(t0.center(), Pos2::new(-200.0, 40.0));
+    h.settle();
+    assert_eq!(h.app.wins[0].panes[0].tabs.len(), 1, "子視窗剩一個分頁");
+    assert_eq!(h.app.panes[0].tabs.len(), 2);
+    // 最後一個分頁拖到別的視窗 → 合併並關掉子視窗
+    let t0 = h.rect("p0.tab.0");
+    h.drag(t0.center(), Pos2::new(-200.0, 40.0));
+    h.settle();
+    assert!(h.app.wins.is_empty(), "{:?} {}", h.app.log_actions, h.app.status);
+    assert_eq!(h.app.panes[0].tabs.len(), 3, "主視窗收到兩個分頁");
+    // 只剩一個分頁的子視窗拖到空處：不動
+    h.app.view_child = None;
+    h.keym(CTRL, Key::N);
+    h.settle();
+    let vid = h.app.wins[0].vid;
+    h.app.view_child = Some(vid);
+    h.settle();
+    let t0 = h.rect("p0.tab.0");
+    h.drag(t0.center(), Pos2::new(1500.0, 1000.0));
+    h.settle();
+    assert_eq!(h.app.wins.len(), 1);
+    assert!(h.app.status.contains("拖到另一個視窗上才能合併"), "{}", h.app.status);
+    // 子視窗 Ctrl+W 關最後一個分頁 → 關視窗
+    h.keym(CTRL, Key::W);
+    h.settle();
+    assert!(h.app.wins.is_empty());
+    h.app.view_child = None;
+    // 關主視窗時還有其他視窗：取消關閉，主視窗接手那個視窗的分頁
+    let c = h.ctx.clone();
+    h.app.panes[0].tab_mut().navigate(d.path().join("bbb_dir"), &c);
+    h.settle();
+    h.keym(CTRL, Key::N);
+    h.settle();
+    h.app.panes[0].tab_mut().navigate(d.path().to_path_buf(), &h.ctx.clone());
+    h.settle();
+    let child_path = h.app.wins[0].panes[0].tabs[0].path.clone();
+    assert!(child_path.ends_with("bbb_dir"));
+    h.t += 0.05;
+    let mut raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1400.0, 1300.0))), time: Some(h.t), ..Default::default() };
+    raw.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { events: vec![egui::ViewportEvent::Close], ..Default::default() });
+    let app = &mut h.app;
+    let out = h.ctx.run(raw, |ctx| app.ui(ctx));
+    let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(cmds.contains(&egui::ViewportCommand::CancelClose), "{:?}", cmds);
+    h.settle();
+    assert!(h.app.wins.is_empty());
+    assert!(h.app.panes[0].tab().path.ends_with("bbb_dir"), "主視窗接手子視窗的內容");
+    assert!(h.app.log_actions.iter().any(|a| a == "root-close-promote"));
+    // 只剩一個視窗時關閉＝真的結束（不取消）
+    h.t += 0.05;
+    let mut raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1400.0, 1300.0))), time: Some(h.t), ..Default::default() };
+    raw.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { events: vec![egui::ViewportEvent::Close], ..Default::default() });
+    let app = &mut h.app;
+    let out = h.ctx.run(raw, |ctx| app.ui(ctx));
+    assert!(!out.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::CancelClose));
+}
