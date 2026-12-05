@@ -41,8 +41,8 @@ pub fn raw_shellnew() -> (Vec<RawEntry>, Option<Vec<String>>) {
 
 /// 同步讀取（背景執行緒與自我測試用）
 pub fn load_new_items() -> Vec<NewItem> {
-    let (raw, classes) = imp::read_shellnew();
-    shellnew::build(raw, classes.as_deref())
+    let (raw, _classes) = imp::read_shellnew();
+    shellnew::build(raw, None)
 }
 
 /// 範本資料夾：使用者、所有使用者、%WINDIR%\ShellNew、Office 隨選即用
@@ -407,8 +407,6 @@ mod imp {
                 let s = String::from_utf16_lossy(&buf[..len as usize]);
                 if s.starts_with('.') {
                     v.push(s);
-                } else if !v.is_empty() {
-                    break; // HKCR 依名稱排序，「.」開頭的都在前面
                 }
                 i += 1;
             }
@@ -425,10 +423,9 @@ mod imp {
                 u.split(|&c| c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect::<Vec<_>>()
             })
             .filter(|v: &Vec<String>| v.iter().any(|s| s.starts_with('.')));
-        let exts: Vec<String> = match &classes {
-            Some(c) => c.iter().filter(|s| s.starts_with('.')).cloned().collect(),
-            None => dot_keys(),
-        };
+        // 檔案總管的 Classes 快取常常過期（使用者電腦上就少了 .txt .bmp .py），所以一律列舉 HKCR，
+        // 依副檔名排序，跟檔案總管實際顯示的順序一致；Classes 只放進自我測試報告參考。
+        let exts: Vec<String> = dot_keys();
         let mut out = vec![];
         for ext in exts {
             let prog = reg_str(HKEY_CLASSES_ROOT, &ext, "").filter(|p| !p.is_empty());
@@ -452,7 +449,68 @@ mod imp {
                 ext,
             });
         }
+        // Store 版記事本／小畫家／Python 等封裝 App 的「新增」項目寫在套件的 AppxManifest.xml，不在 HKCR
+        for e in packaged_shellnew() {
+            if !out.iter().any(|o: &RawEntry| o.ext.eq_ignore_ascii_case(&e.ext)) {
+                out.push(e);
+            }
+        }
         (out, classes)
+    }
+
+    fn sub_keys(root: HKEY, key: &str) -> Vec<String> {
+        let mut v = vec![];
+        unsafe {
+            let k = w(key);
+            let mut hk = HKEY::default();
+            if RegOpenKeyExW(root, PCWSTR(k.as_ptr()), 0, KEY_READ, &mut hk) != ERROR_SUCCESS {
+                return v;
+            }
+            let mut i = 0u32;
+            loop {
+                let mut buf = [0u16; 512];
+                let mut len = buf.len() as u32;
+                if RegEnumKeyExW(hk, i, PWSTR(buf.as_mut_ptr()), &mut len, None, PWSTR::null(), None, None) != ERROR_SUCCESS {
+                    break;
+                }
+                v.push(String::from_utf16_lossy(&buf[..len as usize]));
+                i += 1;
+            }
+            let _ = RegCloseKey(hk);
+        }
+        v
+    }
+
+    fn packaged_shellnew() -> Vec<RawEntry> {
+        const REPO: &str = "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
+        let mut out: Vec<RawEntry> = vec![];
+        // 新版本排在後面：倒著看，同一個副檔名以最新版為準
+        for full in sub_keys(HKEY_CURRENT_USER, REPO).into_iter().rev() {
+            let Some(root) = reg_str(HKEY_CURRENT_USER, &format!("{}\\{}", REPO, full), "PackageRootFolder").filter(|r| !r.is_empty()) else { continue };
+            let root = PathBuf::from(root);
+            let Ok(xml) = std::fs::read_to_string(root.join("AppxManifest.xml")) else { continue };
+            if !xml.contains("ShellNewFileName") {
+                continue;
+            }
+            for (ext, file, disp) in fastfm_core::shellnew::parse_manifest_shellnew(&xml) {
+                if out.iter().any(|o| o.ext == ext) {
+                    continue;
+                }
+                let tpl = root.join(&file);
+                let menu = disp.and_then(|d| match fastfm_core::shellnew::ms_resource_ref(&full, &d) {
+                    Some(r) => Some(indirect(&r)).filter(|x| !x.is_empty()),
+                    None => Some(d),
+                });
+                out.push(RawEntry {
+                    type_name: crate::winshell::type_name(&ext[1..]).unwrap_or_default(),
+                    file_name: Some(tpl.display().to_string()),
+                    menu_text: menu,
+                    ext,
+                    ..Default::default()
+                });
+            }
+        }
+        out
     }
 
     pub fn create_lnk(lnk: &Path, target: &Path) -> Result<(), String> {

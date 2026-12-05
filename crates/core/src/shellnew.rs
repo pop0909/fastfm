@@ -76,7 +76,7 @@ pub fn build(raw: Vec<RawEntry>, classes: Option<&[String]>) -> Vec<NewItem> {
         };
         let tname = if r.type_name.trim().is_empty() { format!("{} 檔案", ext[1..].to_uppercase()) } else { r.type_name.trim().to_string() };
         let name = r.menu_text.filter(|m| !m.trim().is_empty()).map(|m| m.replace('&', "").trim().to_string()).unwrap_or_else(|| tname.clone());
-        let file_base = r.item_name.filter(|m| !m.trim().is_empty() && !m.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])).map(|m| m.trim().to_string()).unwrap_or_else(|| default_base(&tname));
+        let file_base = r.item_name.filter(|m| !m.trim().is_empty() && !m.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])).map(|m| m.trim().to_string()).unwrap_or_else(|| default_base(&name));
         if rest.iter().any(|(_, it)| it.ext == ext) {
             continue;
         }
@@ -142,8 +142,68 @@ pub fn data_from_string(s: &str) -> Vec<u8> {
     s.as_bytes().to_vec()
 }
 
+/// 封裝 App（Store 版記事本、小畫家、Python…）在 AppxManifest.xml 宣告的「新增」項目：
+/// `<uap:FileType uap4:ShellNewFileName="Assets\\New.txt" uap4:ShellNewDisplayName="ms-resource:…">.txt</uap:FileType>`
+/// 回傳 (副檔名, 套件內的範本檔, 顯示名稱)
+pub fn parse_manifest_shellnew(xml: &str) -> Vec<(String, String, Option<String>)> {
+    let mut out = vec![];
+    let mut rest = xml;
+    while let Some(i) = rest.find("ShellNewFileName=") {
+        let tag_start = rest[..i].rfind('<').unwrap_or(0);
+        let after = &rest[i..];
+        let Some(gt) = after.find('>') else { break };
+        let attrs = &rest[tag_start..i + gt];
+        let body_and_more = &after[gt + 1..];
+        let ext = body_and_more.split('<').next().unwrap_or("").trim().to_lowercase();
+        let attr = |name: &str| -> Option<String> {
+            let k = format!("{}=", name);
+            let j = attrs.find(&k)?;
+            let v = &attrs[j + k.len()..];
+            let q = v.chars().next()?;
+            if q != '"' && q != '\'' {
+                return None;
+            }
+            let v = &v[1..];
+            v.find(q).map(|e| v[..e].to_string())
+        };
+        if let Some(file) = attr("ShellNewFileName") {
+            if ext.starts_with('.') && !out.iter().any(|(e, _, _): &(String, String, Option<String>)| *e == ext) {
+                out.push((ext, file, attr("ShellNewDisplayName").filter(|d| !d.trim().is_empty())));
+            }
+        }
+        rest = &rest[i + gt..];
+    }
+    out
+}
+
+/// "ms-resource:Resources/X" → SHLoadIndirectString 可用的 "@{套件全名?ms-resource://套件名/Resources/X}"
+pub fn ms_resource_ref(package_full_name: &str, res: &str) -> Option<String> {
+    let r = res.trim().strip_prefix("ms-resource:")?;
+    let name = package_full_name.split('_').next()?;
+    let path = if r.starts_with("//") { format!("ms-resource:{}", r) } else { format!("ms-resource://{}/{}", name, r.trim_start_matches('/')) };
+    Some(format!("@{{{}?{}}}", package_full_name, path))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn packaged_manifest() {
+        let xml = r#"<Extensions><uap:Extension Category="windows.fileTypeAssociation"><uap:FileTypeAssociation Name="bmp"><uap:SupportedFileTypes>
+<uap:FileType>.dib</uap:FileType>
+<uap:FileType uap4:ShellNewFileName="Assets\NewBitmapImage.bmp" uap4:ShellNewDisplayName="ms-resource:Resources/ShellNewDisplayName_Bmp">.bmp</uap:FileType>
+<uap:FileType ContentType="text/x-python" uap4:ShellNewFileName='templates\template.py'>.PY</uap:FileType>
+</uap:SupportedFileTypes></uap:FileTypeAssociation></uap:Extension></Extensions>"#;
+        let v = super::parse_manifest_shellnew(xml);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0], (".bmp".into(), "Assets\\NewBitmapImage.bmp".into(), Some("ms-resource:Resources/ShellNewDisplayName_Bmp".into())));
+        assert_eq!(v[1], (".py".into(), "templates\\template.py".into(), None));
+        assert_eq!(
+            super::ms_resource_ref("Microsoft.Paint_11.2609.441.0_x64__8wekyb3d8bbwe", "ms-resource:Resources/ShellNewDisplayName_Bmp").unwrap(),
+            "@{Microsoft.Paint_11.2609.441.0_x64__8wekyb3d8bbwe?ms-resource://Microsoft.Paint/Resources/ShellNewDisplayName_Bmp}"
+        );
+        assert!(super::ms_resource_ref("x_1", "Plain").is_none());
+    }
+
     use super::*;
 
     fn raw(ext: &str, name: &str) -> RawEntry {
@@ -181,6 +241,9 @@ mod tests {
         // MenuText／ItemName 優先
         let v = build(vec![RawEntry { menu_text: Some("&PowerPoint 簡報".into()), item_name: Some("新增簡報".into()), ..raw(".pptx", "Microsoft PowerPoint 簡報") }], None);
         assert_eq!((v[2].name.as_str(), v[2].file_base.as_str()), ("PowerPoint 簡報", "新增簡報"));
+        // 封裝 App 只有顯示名稱（小畫家的 .bmp 類型名稱是「BMP 檔案」）→ 檔名用顯示名稱
+        let v = build(vec![RawEntry { menu_text: Some("點陣圖影像".into()), file_name: Some("C:\\x.bmp".into()), ..raw(".bmp", "BMP 檔案") }], None);
+        assert_eq!(v[2].file_base, "新增點陣圖影像");
     }
 
     #[test]
