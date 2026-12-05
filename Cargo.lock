@@ -805,10 +805,12 @@ dependencies = [
  "chardetng",
  "encoding_rs",
  "ignore",
+ "memchr",
  "rayon",
  "regex",
  "tempfile",
  "trash",
+ "windows-sys 0.59.0",
  "xxhash-rust",
  "zip",
 ]

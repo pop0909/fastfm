@@ -70,31 +70,36 @@ impl EntryFilter {
         false
     }
     pub fn matches(&self, e: &Entry) -> bool {
-        if self.quick_reject(e.is_dir) {
+        self.matches_parts(&e.name(), e.is_dir, e.size, e.modified)
+    }
+    /// 不需要 Entry 的版本（索引搜尋用，避免先組完整路徑）。
+    pub fn matches_parts(&self, name: &str, is_dir: bool, size: u64, modified: i64) -> bool {
+        if self.quick_reject(is_dir) {
             return false;
         }
         if let Some(m) = self.min_size {
-            if e.size < m {
+            if size < m {
                 return false;
             }
         }
         if let Some(m) = self.max_size {
-            if e.size > m {
+            if size > m {
                 return false;
             }
         }
         if let Some(a) = self.after {
-            if e.modified == i64::MIN || e.modified < a {
+            if modified == i64::MIN || modified < a {
                 return false;
             }
         }
         if let Some(b) = self.before {
-            if e.modified == i64::MIN || e.modified >= b {
+            if modified == i64::MIN || modified >= b {
                 return false;
             }
         }
         if let Some(k) = self.kind {
-            if kind_of_ext(&e.extension_lower()) != Some(k) {
+            let ext = if is_dir { String::new() } else { std::path::Path::new(name).extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default() };
+            if kind_of_ext(&ext) != Some(k) {
                 return false;
             }
         }

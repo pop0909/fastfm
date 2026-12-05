@@ -17,3 +17,7 @@ pub mod group;
 pub mod unc;
 pub mod recycle;
 pub mod defaultfm;
+pub mod walk;
+pub mod fsindex;
+#[cfg(windows)]
+pub mod ntfs;
