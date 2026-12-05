@@ -3,7 +3,7 @@
 export WINEDEBUG=-all WINEPREFIX=$HOME/.wine-fastfm DISPLAY=:99
 exe=$1; dir=$2; tag=$3
 SD=$WINEPREFIX/drive_c/users/box/AppData/Roaming/fastfm; mkdir -p $SD
-echo '{"theme":"Light","show_preview":true}' > $SD/settings.json
+echo "{\"theme\":\"Light\",\"show_preview\":true${EXTRA}}" > $SD/settings.json
 log=/tmp/m-$tag.log; rm -f $log
 FASTFM_LOG=$log wine "$exe" "$dir" --single >/dev/null 2>&1 &
 sleep 14

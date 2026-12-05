@@ -784,6 +784,7 @@ dependencies = [
  "encoding_rs",
  "fastfm-core",
  "image",
+ "libc",
  "memmap2",
  "notify",
  "raw-window-handle",

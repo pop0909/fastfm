@@ -13,3 +13,7 @@ pub mod content;
 pub mod archive;
 pub mod ops;
 pub mod undo;
+pub mod group;
+pub mod unc;
+pub mod recycle;
+pub mod defaultfm;

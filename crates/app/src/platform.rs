@@ -486,6 +486,16 @@ pub fn is_root_view(p: &Path) -> bool {
     p.as_os_str().is_empty()
 }
 
+/// 資源回收筒虛擬路徑
+pub const BIN_PATH: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
+pub fn is_bin(p: &Path) -> bool {
+    p.as_os_str() == BIN_PATH
+}
+/// 本機／資源回收筒／\\server 等不是真實資料夾的位置
+pub fn is_virtual(p: &Path) -> bool {
+    is_root_view(p) || is_bin(p) || fastfm_core::unc::parse_unc(&p.to_string_lossy()).map(|u| u.is_server_only()).unwrap_or(false)
+}
+
 #[cfg(windows)]
 pub fn tz_offset_secs() -> Option<i64> {
     // 用 C 執行階段無關的方法：比較 FileTimeToLocalFileTime

@@ -1,32 +1,21 @@
-//! 大圖示檢視的縮圖：只替看得到的項目排隊、2 條背景執行緒解碼、LRU 上限避免吃 RAM。
+//! 大圖示檢視的縮圖與真實檔案圖示：只替看得到的項目排隊、背景執行緒（STA COM）載入、
+//! 依副檔名快取圖示（exe/lnk/ico 等逐檔）、LRU 位元組上限、捲走就取消。
+use crate::texcache::AsyncCache;
+use crate::winshell::{self, IconKey};
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
-use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::Arc;
 
 const SIZE: u32 = 128;
-const CAP: usize = 300; // 約 300 × 128×128×4 ≈ 19 MB 上限（實際縮圖多半更小）
-
-enum Slot {
-    Pending,
-    Ready(TextureHandle),
-    Failed,
-}
-
-type Queue = Arc<(Mutex<Vec<PathBuf>>, Condvar)>;
-
-pub struct Thumbs {
-    map: HashMap<PathBuf, Slot>,
-    order: VecDeque<PathBuf>,
-    queue: Queue,
-    rx: mpsc::Receiver<(PathBuf, Option<ColorImage>)>,
-    tx: mpsc::Sender<(PathBuf, Option<ColorImage>)>,
-    started: bool,
-}
 
 pub fn wants_thumb(ext: &str) -> bool {
     matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
-        || (cfg!(windows) && matches!(ext, "mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "m4v" | "pdf" | "heic"))
+        || (cfg!(windows)
+            && matches!(
+                ext,
+                "mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "m4v" | "pdf" | "heic" | "heif" | "tif" | "tiff" | "docx" | "xlsx" | "pptx" | "doc"
+                    | "xls" | "ppt" | "odt" | "ods" | "odp" | "psd" | "svg" | "jfif" | "avif" | "3mf" | "stl" | "mp3" | "flac" | "m4a"
+            ))
 }
 
 fn make(p: &Path) -> Option<ColorImage> {
@@ -49,79 +38,73 @@ fn make(p: &Path) -> Option<ColorImage> {
     Some(ColorImage::from_rgba_unmultiplied([t.width() as usize, t.height() as usize], t.as_raw()))
 }
 
+fn to_tex(ctx: &egui::Context, name: &str, img: ColorImage) -> (TextureHandle, usize) {
+    let sz = img.width() * img.height() * 4;
+    (ctx.load_texture(name, img, TextureOptions::LINEAR), sz)
+}
+
+pub struct Thumbs {
+    thumbs: AsyncCache<PathBuf, ColorImage, TextureHandle>,
+    icons: AsyncCache<(IconKey, u8), ColorImage, TextureHandle>,
+    repaint_set: bool,
+}
+
 impl Default for Thumbs {
     fn default() -> Self {
-        let (tx, rx) = mpsc::channel();
-        Thumbs { map: HashMap::new(), order: VecDeque::new(), queue: Arc::new((Mutex::new(Vec::new()), Condvar::new())), rx, tx, started: false }
+        Thumbs {
+            // 縮圖：2 條執行緒、最多 600 張／32 MB
+            thumbs: AsyncCache::new(2, 600, 32 << 20, Arc::new(|p: &PathBuf| make(p))).with_init(winshell::com_init),
+            // 圖示：1 條執行緒；多半依副檔名共用，逐檔的 exe/lnk 也算在 24 MB 內
+            icons: AsyncCache::new(1, 4000, 24 << 20, Arc::new(|k: &(IconKey, u8)| {
+                winshell::shell_icon(&k.0, k.1).map(|t| ColorImage::from_rgba_unmultiplied([t.w as usize, t.h as usize], &t.rgba))
+            }))
+            .with_init(winshell::com_init),
+            repaint_set: false,
+        }
     }
 }
 
 impl Thumbs {
-    fn start(&mut self, ctx: &egui::Context) {
-        if self.started {
-            return;
-        }
-        self.started = true;
-        for _ in 0..2 {
-            let q = self.queue.clone();
-            let tx = self.tx.clone();
-            let ctx = ctx.clone();
-            std::thread::spawn(move || loop {
-                let p = {
-                    let (m, cv) = &*q;
-                    let mut g = m.lock().unwrap();
-                    while g.is_empty() {
-                        g = cv.wait(g).unwrap();
-                    }
-                    g.pop().unwrap()
-                };
-                let img = make(&p);
-                if tx.send((p, img)).is_err() {
-                    return;
-                }
-                ctx.request_repaint();
-            });
+    fn ensure_repaint(&mut self, ctx: &egui::Context) {
+        if !self.repaint_set {
+            self.repaint_set = true;
+            let c = ctx.clone();
+            let f: Arc<dyn Fn() + Send + Sync> = Arc::new(move || c.request_repaint());
+            self.thumbs.set_repaint(f.clone());
+            self.icons.set_repaint(f);
         }
     }
 
-    /// 每格開始：丟掉上一格排隊但還沒開始的請求（使用者已捲走）
+    /// 每格開始：丟掉上一格排隊但還沒開始的請求（使用者已捲走）、收下完成的結果
     pub fn begin_frame(&mut self, ctx: &egui::Context) {
-        let dropped: Vec<PathBuf> = std::mem::take(&mut *self.queue.0.lock().unwrap());
-        for p in dropped {
-            self.map.remove(&p);
-        }
-        while let Ok((p, img)) = self.rx.try_recv() {
-            let slot = match img {
-                Some(i) => Slot::Ready(ctx.load_texture("thumb", i, TextureOptions::LINEAR)),
-                None => Slot::Failed,
-            };
-            self.map.insert(p.clone(), slot);
-            self.order.push_back(p);
-            while self.order.len() > CAP {
-                if let Some(old) = self.order.pop_front() {
-                    self.map.remove(&old);
-                }
-            }
-        }
+        self.ensure_repaint(ctx);
+        self.thumbs.begin_frame(|_, img| Some(to_tex(ctx, "thumb", img)));
+        self.icons.begin_frame(|_, img| Some(to_tex(ctx, "icon", img)));
     }
 
     pub fn get(&mut self, ctx: &egui::Context, p: &Path) -> Option<&TextureHandle> {
-        if !self.map.contains_key(p) {
-            self.start(ctx);
-            self.map.insert(p.to_path_buf(), Slot::Pending);
-            let (m, cv) = &*self.queue;
-            m.lock().unwrap().push(p.to_path_buf());
-            cv.notify_one();
-            return None;
-        }
-        match self.map.get(p) {
-            Some(Slot::Ready(t)) => Some(t),
-            _ => None,
-        }
+        self.ensure_repaint(ctx);
+        self.thumbs.get(&p.to_path_buf())
+    }
+
+    /// 真實檔案圖示（size：winshell::ICON_*）
+    pub fn icon(&mut self, ctx: &egui::Context, key: IconKey, size: u8) -> Option<&TextureHandle> {
+        self.ensure_repaint(ctx);
+        self.icons.get(&(key, size))
     }
 
     #[allow(dead_code)]
     pub fn is_failed(&self, p: &Path) -> bool {
-        matches!(self.map.get(p), Some(Slot::Failed))
+        self.thumbs.is_failed(&p.to_path_buf())
+    }
+
+    /// (縮圖位元組, 圖示位元組, 圖示數)
+    #[allow(dead_code)]
+    pub fn stats(&self) -> (usize, usize, usize) {
+        (self.thumbs.bytes(), self.icons.bytes(), self.icons.len())
+    }
+
+    pub fn clear_icons(&mut self) {
+        self.icons.clear();
     }
 }

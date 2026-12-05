@@ -114,6 +114,13 @@ pub struct Preview {
     player: Option<crate::media::Player>,
     player_err: Option<String>,
     seek_pos: Option<f32>,
+    /// 系統預覽處理常式（Office 等）
+    pub host: crate::prevhost::PrevHost,
+    pub use_handlers: bool,
+    /// 目前檔案的處理常式 CLSID
+    pub handler: Option<String>,
+    pub host_failed: Option<String>,
+    pub host_state: crate::prevhost::HostState,
 }
 
 impl Default for Preview {
@@ -134,6 +141,11 @@ impl Default for Preview {
             player: None,
             player_err: None,
             seek_pos: None,
+            host: Default::default(),
+            use_handlers: true,
+            handler: None,
+            host_failed: None,
+            host_state: crate::prevhost::HostState::Idle,
         }
     }
 }
@@ -348,6 +360,11 @@ impl Preview {
         }
         self.gen += 1;
         self.rx = None;
+        // 換檔案：卸載系統預覽處理常式
+        self.host.hide();
+        self.handler = None;
+        self.host_failed = None;
+        self.host_state = crate::prevhost::HostState::Idle;
         // 離開時釋放動畫影格與播放器
         self.player = None;
         self.player_err = None;
@@ -386,6 +403,10 @@ impl Preview {
         if self.in_zip && self.kind == Kind::Other {
             self.state = State::Info { thumb: None, note: Some("壓縮檔內的項目：按「開啟」會先解壓到暫存資料夾".into()) };
             return;
+        }
+        if self.kind == Kind::Other && self.use_handlers {
+            let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            self.handler = self.host.handler_for(&ext);
         }
         self.state = State::Loading;
         let (tx, rx) = mpsc::channel();
@@ -670,9 +691,36 @@ impl Preview {
                     }
                 });
             }
+            State::Info { .. } | State::Loading if self.handler.is_some() && self.host_failed.is_none() && self.path.is_some() => {
+                // 系統預覽處理常式：原生子視窗放在這塊區域上
+                let (rect, _) = ui.allocate_exact_size(ui.available_size().max(egui::vec2(10.0, 10.0)), egui::Sense::hover());
+                crate::testhook::rec(|| "preview.host".into(), rect);
+                let ppp = ui.ctx().pixels_per_point();
+                let px = [(rect.left() * ppp).round() as i32, (rect.top() * ppp).round() as i32, (rect.width() * ppp).round() as i32, (rect.height() * ppp).round() as i32];
+                let path = self.path.clone().unwrap();
+                let clsid = self.handler.clone().unwrap();
+                let st = self.host.show(&path, &clsid, px);
+                match &st {
+                    crate::prevhost::HostState::Failed(e) => {
+                        self.host_failed = Some(e.clone());
+                        ui.ctx().request_repaint();
+                    }
+                    crate::prevhost::HostState::Loading => {
+                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "正在載入系統預覽…", egui::FontId::proportional(13.0), ui.visuals().weak_text_color());
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                    }
+                    _ => {}
+                }
+                self.host_state = st;
+            }
             State::Info { thumb, note } => {
                 if let Some(n) = note {
                     ui.weak(n.as_str());
+                }
+                if let Some(e) = &self.host_failed {
+                    ui.weak(format!("系統預覽無法使用（{}），改顯示縮圖。", e));
+                } else if self.kind == Kind::Other && thumb.is_none() && !self.in_zip {
+                    ui.weak("此格式沒有可用的預覽；可用上方按鈕以預設程式開啟。");
                 }
                 if let Some(t) = thumb {
                     let avail = ui.available_width();

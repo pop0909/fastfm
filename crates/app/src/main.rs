@@ -1,5 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod app;
+mod args;
+mod fmreg;
 mod fonts;
 mod nav;
 mod pane;
@@ -12,47 +14,16 @@ mod testhook;
 mod theme;
 mod thumbs;
 mod tools;
+mod texcache;
+mod layout;
+mod props;
+mod recyclebin;
+mod winshell;
+mod prevhost;
 
 use eframe::egui;
 
-/// 啟動參數（也用於自動化截圖）：
-///   fastfm.exe [左窗格路徑] [--right=路徑] [--select=檔名] [--search=關鍵字]
-///              [--tool=rename|dupes|space] [--autorun] [--exit-after-list]
-#[derive(Default, Clone, Debug)]
-pub struct Args {
-    pub left: Option<std::path::PathBuf>,
-    pub right: Option<std::path::PathBuf>,
-    pub select: Option<String>,
-    pub search: Option<String>,
-    pub tool: Option<String>,
-    pub autorun: bool,
-    pub exit_after_list: bool,
-    pub single: bool,
-}
-
-fn parse_args() -> Args {
-    let mut a = Args::default();
-    for s in std::env::args().skip(1) {
-        if let Some(v) = s.strip_prefix("--right=") {
-            a.right = Some(v.into());
-        } else if let Some(v) = s.strip_prefix("--select=") {
-            a.select = Some(v.into());
-        } else if let Some(v) = s.strip_prefix("--search=") {
-            a.search = Some(v.into());
-        } else if let Some(v) = s.strip_prefix("--tool=") {
-            a.tool = Some(v.into());
-        } else if s == "--autorun" {
-            a.autorun = true;
-        } else if s == "--exit-after-list" {
-            a.exit_after_list = true;
-        } else if s == "--single" {
-            a.single = true;
-        } else if !s.starts_with("--") {
-            a.left = Some(s.into());
-        }
-    }
-    a
-}
+pub use args::Args;
 
 /// 設定 FASTFM_LOG=檔案路徑 時寫入除錯/效能紀錄。
 pub fn log(msg: &str) {
@@ -65,7 +36,10 @@ pub fn log(msg: &str) {
 }
 
 fn main() -> eframe::Result<()> {
-    let args = parse_args();
+    let args = args::parse_args();
+    if let Some(cmd) = &args.default_fm {
+        std::process::exit(fmreg::cli(cmd));
+    }
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 760.0])

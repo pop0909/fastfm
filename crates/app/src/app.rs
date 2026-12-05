@@ -9,6 +9,10 @@ use crate::settings::{format_binding, format_shortcut, Binding, Cmd, PaneState, 
 use crate::testhook::rec;
 use crate::theme;
 use crate::thumbs::Thumbs;
+use crate::props::PropCache;
+use fastfm_core::defaultfm::Registry;
+use fastfm_core::group::GroupBy;
+use fastfm_core::recycle::BinItem;
 use crate::tools::{DupesTool, IndexJob, RenameTool, SpaceTool, ToolReq};
 use crate::Args;
 use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke, Vec2};
@@ -28,6 +32,12 @@ enum Confirm {
     Undo(UndoRec),
     Rename,
     Reset,
+    /// 資源回收筒永久刪除（stage 0 → 1 二次確認）
+    Purge { items: Vec<BinItem>, stage: u8 },
+    /// 清空資源回收筒（二次確認）
+    EmptyBin { stage: u8 },
+    /// 設為預設檔案管理員（說明 + 確認）
+    DefaultFm,
 }
 
 struct OpDone {
@@ -43,10 +53,12 @@ enum JobKind {
     Transfer { srcs: Vec<PathBuf>, dest: PathBuf, mov: bool },
     Extract { zip: PathBuf, dest: PathBuf },
     Compress { srcs: Vec<PathBuf>, dest_zip: PathBuf },
+    /// 從資源回收筒還原
+    Restore { items: Vec<BinItem> },
 }
 
 enum JobMsg {
-    Conflict { src: PathBuf, dst: PathBuf, reply: mpsc::Sender<(Conflict, bool)> },
+    Conflict { src: PathBuf, dst: PathBuf, src_info: Option<String>, reply: mpsc::Sender<(Conflict, bool)> },
     Done(OpDone, Option<UndoRec>),
 }
 
@@ -63,6 +75,7 @@ struct Job {
 struct ConflictAsk {
     src: PathBuf,
     dst: PathBuf,
+    src_info: Option<String>,
     reply: mpsc::Sender<(Conflict, bool)>,
     all: bool,
 }
@@ -72,6 +85,7 @@ fn job_label(k: &JobKind) -> String {
         JobKind::Transfer { srcs, mov, .. } => format!("{} {} 個項目", if *mov { "移動" } else { "複製" }, srcs.len()),
         JobKind::Extract { zip, .. } => format!("解壓縮 {}", zip.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
         JobKind::Compress { dest_zip, .. } => format!("壓縮成 {}", dest_zip.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
+        JobKind::Restore { items } => format!("還原 {} 個項目", items.len()),
     }
 }
 
@@ -114,6 +128,10 @@ pub struct App {
     nav_items: NavItems,
     preview: Preview,
     thumbs: Thumbs,
+    props: PropCache,
+    /// 登錄檔（預設檔案管理員）；測試用記憶體版本
+    pub reg: Box<dyn Registry>,
+    default_fm_on: Option<bool>,
     clip: Option<(Vec<PathBuf>, bool)>,
     confirm: Option<Confirm>,
     rename_tool: RenameTool,
@@ -163,7 +181,7 @@ fn home() -> PathBuf {
 }
 
 fn usable(p: &std::path::Path) -> bool {
-    platform::is_root_view(p) && cfg!(windows) || p.is_dir()
+    platform::is_root_view(p) || platform::is_bin(p) || p.is_dir()
 }
 
 impl App {
@@ -221,6 +239,13 @@ impl App {
             nav_items: NavItems::load(),
             preview: Preview::default(),
             thumbs: Thumbs::default(),
+            props: {
+                let mut pc = PropCache::default();
+                pc.set_repaint(ctx);
+                pc
+            },
+            reg: if persist { crate::fmreg::system_registry() } else { crate::fmreg::mem_registry() },
+            default_fm_on: None,
             clip: None,
             confirm: None,
             rename_tool: RenameTool::default(),
@@ -329,7 +354,7 @@ impl App {
 
     fn current_dir_of(&self, pi: usize) -> Option<PathBuf> {
         let t = self.panes[pi].tab();
-        if t.mode == Mode::Dir && !t.in_zip && !platform::is_root_view(&t.path) {
+        if t.mode == Mode::Dir && !t.in_zip && !platform::is_virtual(&t.path) {
             Some(t.path.clone())
         } else {
             None
@@ -372,7 +397,7 @@ impl App {
                             return c;
                         }
                         let (rtx, rrx) = mpsc::channel();
-                        if tx2.send(JobMsg::Conflict { src: src.to_path_buf(), dst: dst.to_path_buf(), reply: rtx }).is_err() {
+                        if tx2.send(JobMsg::Conflict { src: src.to_path_buf(), dst: dst.to_path_buf(), src_info: None, reply: rtx }).is_err() {
                             return Conflict::Skip;
                         }
                         ctx3.request_repaint();
@@ -439,6 +464,63 @@ impl App {
                     let select = dest_zip.file_name().map(|n| n.to_string_lossy().into_owned());
                     (OpDone { msg, refresh: vec![parent], trashed: vec![], select }, None)
                 }
+                JobKind::Restore { items } => {
+                    let bin = crate::recyclebin::bin();
+                    let mut apply_all: Option<Conflict> = None;
+                    let tx2 = tx.clone();
+                    let ctx3 = ctx2.clone();
+                    let tz = crate::pane::local_offset_secs();
+                    let exists = |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok();
+                    let rep = fastfm_core::recycle::restore_items(
+                        &*bin,
+                        &items,
+                        &exists,
+                        &mut |it, target| {
+                            if let Some(c) = apply_all {
+                                return c;
+                            }
+                            let info = format!(
+                                "資源回收筒中的項目・{}・刪除於 {}",
+                                if it.is_dir { "資料夾".to_string() } else { format_size(it.size.unwrap_or(0)) },
+                                fastfm_core::util::format_time(it.deleted, tz)
+                            );
+                            let (rtx, rrx) = mpsc::channel();
+                            if tx2.send(JobMsg::Conflict { src: PathBuf::from(&it.name), dst: target.to_path_buf(), src_info: Some(info), reply: rtx }).is_err() {
+                                return Conflict::Skip;
+                            }
+                            ctx3.request_repaint();
+                            match rrx.recv() {
+                                Ok((c, all)) => {
+                                    if all {
+                                        apply_all = Some(c);
+                                    }
+                                    c
+                                }
+                                Err(_) => Conflict::Skip,
+                            }
+                        },
+                        &mut |p| fsops::trash_many(&[p.to_path_buf()]).map_err(|e| e.to_string()),
+                        &|| ctl2.cancel.load(Ordering::Relaxed),
+                    );
+                    let mut refresh = vec![PathBuf::from(platform::BIN_PATH)];
+                    for it in &items {
+                        if !refresh.contains(&it.original_parent) {
+                            refresh.push(it.original_parent.clone());
+                        }
+                    }
+                    let mut msg = format!("已還原 {} 個項目", rep.restored.len());
+                    if rep.skipped > 0 {
+                        msg.push_str(&format!("，略過 {} 項", rep.skipped));
+                    }
+                    if !rep.renamed.is_empty() {
+                        msg.push_str(&format!("，{} 項改名保留（例如「{}」）", rep.renamed.len(), rep.renamed[0].1));
+                    }
+                    if !rep.errors.is_empty() {
+                        msg.push_str(&format!("，{} 個失敗：{}", rep.errors.len(), rep.errors[0]));
+                    }
+                    let select = rep.restored.first().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+                    (OpDone { msg, refresh, trashed: vec![], select }, None)
+                }
             };
             let _ = tx.send(JobMsg::Done(done, undo));
             ctx2.request_repaint();
@@ -457,7 +539,7 @@ impl App {
         let mut finished = None;
         while let Ok(m) = job.rx.try_recv() {
             match m {
-                JobMsg::Conflict { src, dst, reply } => self.conflict = Some(ConflictAsk { src, dst, reply, all: false }),
+                JobMsg::Conflict { src, dst, src_info, reply } => self.conflict = Some(ConflictAsk { src, dst, src_info, reply, all: false }),
                 JobMsg::Done(d, u) => finished = Some((d, u)),
             }
         }
@@ -560,11 +642,56 @@ impl App {
             let mut refresh: Vec<PathBuf> = paths.iter().filter_map(|p| p.parent().map(|x| x.to_path_buf())).collect();
             refresh.sort();
             refresh.dedup();
+            refresh.push(PathBuf::from(platform::BIN_PATH));
             match fsops::trash_many(&paths) {
                 Ok(()) => OpDone { msg: format!("已將 {} 個項目移到資源回收筒", n), refresh, trashed: paths, select: None },
                 Err(e) => OpDone { msg: format!("送資源回收筒失敗（未刪除任何檔案）：{}", e), refresh, trashed: vec![], select: None },
             }
         });
+    }
+
+    /// 永久刪除（只從資源回收筒）：items＝None 表示清空整個回收筒
+    fn do_purge(&mut self, items: Option<Vec<BinItem>>, ctx: &egui::Context) {
+        self.log_actions.push(match &items {
+            Some(v) => format!("bin purge {}", v.len()),
+            None => "bin empty".into(),
+        });
+        self.start_op("永久刪除中…".into(), ctx, move || {
+            let bin = crate::recyclebin::bin();
+            let items = match items {
+                Some(v) => Ok(v),
+                None => bin.list(),
+            };
+            let refresh = vec![PathBuf::from(platform::BIN_PATH)];
+            let msg = match items {
+                Ok(v) if v.is_empty() => "資源回收筒是空的".to_string(),
+                Ok(v) => match bin.purge(&v) {
+                    Ok(()) => format!("已永久刪除 {} 個項目", v.len()),
+                    Err(e) => format!("永久刪除失敗：{}", e),
+                },
+                Err(e) => format!("無法讀取資源回收筒：{}", e),
+            };
+            OpDone { msg, refresh, trashed: vec![], select: None }
+        });
+    }
+
+    /// 設為／取消預設檔案管理員（HKCU）
+    pub fn set_default_fm(&mut self, on: bool) {
+        let r = if on { crate::fmreg::enable(&mut *self.reg) } else { crate::fmreg::disable(&mut *self.reg) };
+        self.status = match r {
+            Ok(()) if on => "已設為預設檔案管理員（Win+E 與開啟資料夾會使用 FastFM）".into(),
+            Ok(()) => "已還原成檔案總管".into(),
+            Err(e) => format!("{}失敗：{}", if on { "設定" } else { "還原" }, e),
+        };
+        self.log_actions.push(format!("default_fm {}", if on { "on" } else { "off" }));
+        self.default_fm_on = None;
+    }
+
+    pub fn default_fm_enabled(&mut self) -> bool {
+        if self.default_fm_on.is_none() {
+            self.default_fm_on = Some(crate::fmreg::is_enabled(&*self.reg));
+        }
+        self.default_fm_on.unwrap()
     }
 
     fn targets(&self, pi: usize) -> Vec<PathBuf> {
@@ -586,13 +713,65 @@ impl App {
         }
     }
 
+    /// 資源回收筒分頁中選取的項目
+    fn bin_selection(&self, pi: usize) -> Vec<BinItem> {
+        let t = self.panes[pi].tab();
+        if !t.in_bin {
+            return vec![];
+        }
+        let mut idx: Vec<u32> = t.view.iter().copied().filter(|i| t.selected.contains(i)).collect();
+        if idx.is_empty() {
+            if let Some(c) = t.cursor.and_then(|c| t.view.get(c)) {
+                idx.push(*c);
+            }
+        }
+        idx.iter().filter_map(|&i| t.bin_items.get(i as usize).cloned()).collect()
+    }
+
     fn handle_action(&mut self, pi: usize, a: Action, ctx: &egui::Context) {
+        let (in_bin, root) = {
+            let t = self.panes[pi].tab();
+            (t.in_bin && t.mode == Mode::Dir, platform::is_root_view(&t.path) && t.mode == Mode::Dir)
+        };
+        // 資源回收筒：Delete＝永久刪除（二次確認）；其他會改動檔案的動作都不允許（請先還原）
+        let a = if in_bin && matches!(a, Action::Trash) { Action::BinPurge } else { a };
+        if in_bin
+            && matches!(
+                a,
+                Action::Cut | Action::Copy | Action::Paste | Action::Rename | Action::RenameCommit(..) | Action::BatchRename | Action::NewFolder | Action::Compress
+                    | Action::Drop { .. } | Action::OpenWith(..) | Action::Extract { .. } | Action::ShellMenu | Action::Properties
+            )
+        {
+            self.status = "資源回收筒裡的項目請先「還原」再操作".into();
+            return;
+        }
+        if root && matches!(a, Action::Cut | Action::Trash | Action::Rename | Action::RenameCommit(..) | Action::BatchRename | Action::Compress | Action::Paste | Action::NewFolder) {
+            self.status = "「本機」頁不能這樣操作".into();
+            return;
+        }
+        if !in_bin && matches!(a, Action::BinRestore | Action::BinPurge) {
+            return;
+        }
         let in_zip = self.panes[pi].tab().in_zip;
         if in_zip && matches!(a, Action::Cut | Action::Paste | Action::Trash | Action::Rename | Action::RenameCommit(..) | Action::BatchRename | Action::NewFolder | Action::Compress | Action::Drop { .. }) {
             self.status = "壓縮檔內只能瀏覽、預覽與開啟；要修改請先解壓縮".into();
             return;
         }
         match a {
+            Action::BinRestore => {
+                let items = self.bin_selection(pi);
+                if !items.is_empty() {
+                    self.log_actions.push(format!("bin restore {}", items.len()));
+                    self.enqueue(JobKind::Restore { items }, ctx);
+                }
+            }
+            Action::BinPurge => {
+                let items = self.bin_selection(pi);
+                if !items.is_empty() {
+                    self.confirm = Some(Confirm::Purge { items, stage: 0 });
+                }
+            }
+            Action::BinEmpty => self.confirm = Some(Confirm::EmptyBin { stage: 0 }),
             Action::Activate => self.active = pi,
             Action::OpenFile(p) => {
                 let zip_file = fastfm_core::archive::is_zip_name(&p) && p.is_file();
@@ -1347,8 +1526,19 @@ impl App {
         }
 
         // 7. 窗格
-        if self.panes.iter().any(|p| p.tab().view_mode == ViewMode::Grid) {
-            self.thumbs.begin_frame(ctx);
+        // 圖示／縮圖／詳細資料欄位：丟掉捲走的請求、收下完成的結果
+        self.thumbs.begin_frame(ctx);
+        self.props.begin_frame();
+        // 設定的預設分組套用到沒有自己選過的分頁
+        let dg = GroupBy::from_code(self.s.group_by);
+        for p in &mut self.panes {
+            for t in &mut p.tabs {
+                if !t.group_explicit && t.group_by != dg {
+                    t.group_by = dg;
+                    t.collapsed.clear();
+                    t.mark_dirty();
+                }
+            }
         }
         let index = self.index.clone();
         let fs = self.focus_search.take();
@@ -1399,7 +1589,10 @@ impl App {
         // 9. 預覽目標
         if self.s.show_preview {
             let t = self.panes[self.active].tab();
-            let target = t.cursor_entry().filter(|_| !platform::is_root_view(&t.path) || t.mode == Mode::Search).map(|e| (e.path.to_path_buf(), e.is_dir));
+            let target = t.cursor_entry().filter(|_| !platform::is_virtual(&t.path) || t.mode == Mode::Search).map(|e| (e.path.to_path_buf(), e.is_dir));
+            self.preview.use_handlers = self.s.preview_handlers;
+            // 原生預覽視窗會蓋住 egui 的彈出選單與對話框：有東西蓋在上面時先藏起來
+            self.preview.host.occluded = self.show_settings || self.confirm.is_some() || self.conflict.is_some() || ctx.memory(|m| m.any_popup_open()) || egui::DragAndDrop::has_any_payload(ctx);
             self.preview.set_target(target, ctx);
         } else {
             // 預覽窗關閉時釋放預覽資源（圖片、動畫影格、播放器）
@@ -1713,7 +1906,7 @@ impl App {
         let inner = body.shrink2(Vec2::new(4.0, 4.0));
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("body", pi)).max_rect(inner).layout(egui::Layout::top_down(egui::Align::LEFT)));
         child.set_clip_rect(inner.intersect(ui.clip_rect()));
-        let mut lc = ListCtx { pane_id: pi, active: is_active, tz: self.tz, thumbs: &mut self.thumbs };
+        let mut lc = ListCtx { pane_id: pi, active: is_active, tz: self.tz, thumbs: &mut self.thumbs, props: &mut self.props };
         self.panes[pi].tab_mut().list_ui(&mut child, &mut self.s, &mut lc, &mut acts);
         ui.painter().rect_stroke(body, 8.0, stroke, egui::StrokeKind::Inside);
         let _ = full;
@@ -1735,7 +1928,8 @@ impl App {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.spacing_mut().button_padding = Vec2::new(8.0, 5.0);
-                let has_sel = { let t = self.panes[pi].tab(); t.has_selection() || t.cursor.is_some() };
+                let (has_sel_any, virt, in_bin) = { let t = self.panes[pi].tab(); (t.has_selection() || t.cursor.is_some(), platform::is_virtual(&t.path) && t.mode == Mode::Dir, platform::is_bin(&t.path) && t.mode == Mode::Dir) };
+                let has_sel = has_sel_any && !virt;
                 let in_dir = self.current_dir_of(pi).is_some();
                 let font = self.s.font_size;
                 let new_label = if self.s.show_button_text { format!("{}  新增  {}", ph::PLUS_CIRCLE, ph::CARET_DOWN) } else { format!("{} {}", ph::PLUS_CIRCLE, ph::CARET_DOWN) };
@@ -1764,7 +1958,8 @@ impl App {
                 if self.cmd_button(ui, ph::PENCIL_SIMPLE, "重新命名", format!("重新命名 ({})，多選時為批次改名", self.s.shortcut_text(Cmd::Rename)), has_sel, false, "rename") {
                     actions.push((pi, Action::Rename));
                 }
-                if self.cmd_button(ui, ph::TRASH, "刪除", format!("移到資源回收筒 ({})，會先確認", self.s.shortcut_text(Cmd::Delete)), has_sel, false, "delete") {
+                let del_tip = if in_bin { format!("從資源回收筒永久刪除 ({})，需二次確認", self.s.shortcut_text(Cmd::Delete)) } else { format!("移到資源回收筒 ({})，會先確認", self.s.shortcut_text(Cmd::Delete)) };
+                if self.cmd_button(ui, ph::TRASH, if in_bin { "永久刪除" } else { "刪除" }, del_tip, has_sel || (in_bin && has_sel_any), false, "delete") {
                     actions.push((pi, Action::Trash));
                 }
                 let undo_tip = match &self.undo {
@@ -1978,9 +2173,10 @@ impl App {
     }
 
     fn settings_page_ui(&mut self, ui: &mut egui::Ui) {
-        let h = |ui: &mut egui::Ui, t: &str| {
+        let hfs = self.s.font_size;
+        let h = move |ui: &mut egui::Ui, t: &str| {
             ui.add_space(4.0);
-            ui.label(egui::RichText::new(t).strong().size(self.s.font_size + 1.0));
+            ui.label(egui::RichText::new(t).strong().size(hfs + 1.0));
             ui.add_space(2.0);
         };
         match self.settings_page {
@@ -2026,6 +2222,10 @@ impl App {
                 });
                 let r = ui.checkbox(&mut self.s.show_button_text, "工具列按鈕顯示文字");
                 rec(|| "settings.button_text".into(), r.rect);
+                h(ui, "圖示");
+                let r = ui.checkbox(&mut self.s.shell_icons, "使用 Windows 的真實檔案圖示與縮圖");
+                rec(|| "settings.shell_icons".into(), r.rect);
+                ui.weak("關閉時使用內建的向量圖示（最省記憶體）。圖示在背景載入、依副檔名快取，只載入看得到的項目。");
             }
             SettingsPage::Layout => {
                 h(ui, "窗格");
@@ -2069,9 +2269,51 @@ impl App {
                     ui.add(egui::Slider::new(&mut self.s.columns.w_dir, 50.0..=600.0));
                     ui.end_row();
                 });
+                h(ui, "更多欄位（背景讀取、只讀看得到的列）");
+                ui.horizontal_wrapped(|ui| {
+                    for (code, label, _) in crate::settings::EXTRA_COLS {
+                        let mut on = self.s.columns.extras.contains(&code);
+                        let r = ui.checkbox(&mut on, label);
+                        rec(|| format!("settings.col.{}", label), r.rect);
+                        if r.changed() {
+                            if on {
+                                self.s.columns.extras.push(code);
+                            } else {
+                                self.s.columns.extras.retain(|c| *c != code);
+                            }
+                        }
+                    }
+                });
+                h(ui, "預設分組依據");
+                ui.horizontal(|ui| {
+                    for g in GroupBy::ALL {
+                        let r = ui.selectable_value(&mut self.s.group_by, g.code(), g.label());
+                        rec(|| format!("settings.group.{}", g.label()), r.rect);
+                    }
+                });
+                ui.weak("套用到詳細資料與大圖示檢視（清單檢視不分組）；也可在空白處按右鍵 →「分組依據」個別設定。點分組標題可收合。");
                 ui.weak("提示：也可以直接拖曳欄位標題的分隔線改寬度；在標題上按右鍵可快速開關欄位；點標題排序。");
             }
             SettingsPage::Behavior => {
+                h(ui, "預設檔案管理員");
+                let on = self.default_fm_enabled();
+                ui.label(if on { "目前：FastFM 是預設檔案管理員（Win+E、開啟資料夾）" } else { "目前：使用 Windows 檔案總管" });
+                let mut want = on;
+                let r = ui.checkbox(&mut want, "把 FastFM 設為預設檔案管理員（Win+E、開啟資料夾）");
+                rec(|| "settings.default_fm".into(), r.rect);
+                if r.changed() {
+                    if want {
+                        self.confirm = Some(Confirm::DefaultFm);
+                    } else {
+                        self.set_default_fm(false);
+                    }
+                }
+                let b = ui.add_enabled(on || crate::fmreg::backup_file().exists(), egui::Button::new(format!("{}  還原成檔案總管", ph::ARROW_COUNTER_CLOCKWISE)));
+                rec(|| "settings.restore_explorer".into(), b.rect);
+                if b.clicked() {
+                    self.set_default_fm(false);
+                }
+                ui.weak("只寫入目前使用者（HKCU），不需要系統管理員權限；寫入前會備份原本的值，還原時完整寫回。");
                 h(ui, "檔案");
                 ui.checkbox(&mut self.s.show_hidden, "顯示隱藏的項目（Ctrl+H）");
                 ui.checkbox(&mut self.s.show_ext, "顯示副檔名（Ctrl+Shift+H）");
@@ -2080,6 +2322,10 @@ impl App {
                 let r = ui.checkbox(&mut self.s.auto_refresh, "資料夾內容變更時自動重新整理");
                 rec(|| "settings.auto_refresh".into(), r.rect);
                 ui.weak("刪除一律送到資源回收筒，並會先詢問確認。");
+                h(ui, "預覽");
+                let r = ui.checkbox(&mut self.s.preview_handlers, "用系統預覽處理常式預覽 Office 等文件");
+                rec(|| "settings.preview_handlers".into(), r.rect);
+                ui.weak("在獨立執行緒載入，超過 8 秒會自動放棄並改顯示縮圖。");
                 h(ui, "拖放");
                 ui.label("拖曳到另一個窗格或資料夾（包含從檔案總管拖進來）：同一磁碟預設移動、跨磁碟預設複製；按住 Ctrl＝複製、Shift＝移動。");
                 h(ui, "復原");
@@ -2163,6 +2409,40 @@ impl App {
                 Confirm::Rename => ("套用批次改名", "確定要套用預覽中的改名嗎？之後可按「復原上一次」還原。".to_string()),
                 Confirm::Reset => ("重設設定", "要把外觀、版面、欄位、快捷鍵與釘選全部還原成預設值嗎？".to_string()),
                 Confirm::Undo(r) => ("復原", format!("要復原「{}」嗎？\n空的新資料夾會被移到資源回收筒（可還原）。", r.describe())),
+                Confirm::Purge { items, stage: 0 } => {
+                    let mut b = format!("確定要永久刪除資源回收筒中的 {} 個項目嗎？\n永久刪除後無法還原。\n\n", items.len());
+                    for it in items.iter().take(8) {
+                        b.push_str(&format!("・{}\n", it.original_path().display()));
+                    }
+                    if items.len() > 8 {
+                        b.push_str(&format!("…以及另外 {} 項\n", items.len() - 8));
+                    }
+                    ("永久刪除", b)
+                }
+                Confirm::Purge { items, .. } => ("再次確認：永久刪除", format!("最後確認：這 {} 個項目會從資源回收筒永久刪除，無法從任何地方還原。\n真的要刪除嗎？", items.len())),
+                Confirm::EmptyBin { stage: 0 } => ("清空資源回收筒", "確定要清空資源回收筒嗎？\n裡面所有項目都會被永久刪除，無法還原。".to_string()),
+                Confirm::EmptyBin { .. } => ("再次確認：清空資源回收筒", "最後確認：資源回收筒中的所有項目都會永久刪除。\n真的要清空嗎？".to_string()),
+                Confirm::DefaultFm => (
+                    "設為預設檔案管理員",
+                    format!(
+                        "FastFM 會寫入目前使用者的登錄檔（HKCU，不需要系統管理員權限），讓下列動作改用 FastFM 開啟：\n\
+                         ・Win+E\n・開啟資料夾、磁碟機（例如雙擊桌面上的資料夾）\n\n\
+                         寫入前會先備份原本的值到：\n{}\n\n\
+                         隨時可以在設定按「還原成檔案總管」完全還原。\n\
+                         注意：如果之後搬移或刪除 fastfm.exe，請先還原。\n\n目前的 FastFM：{}",
+                        crate::fmreg::backup_file().display(),
+                        crate::fmreg::exe_path().display()
+                    ),
+                ),
+            };
+            // 永久刪除類的對話框：按鈕標示清楚、Enter 不會直接確認
+            let dangerous = matches!(c, Confirm::Purge { .. } | Confirm::EmptyBin { .. });
+            let yes_label = match c {
+                Confirm::Purge { stage: 0, .. } | Confirm::EmptyBin { stage: 0 } => "繼續…",
+                Confirm::Purge { .. } => "永久刪除",
+                Confirm::EmptyBin { .. } => "清空",
+                Confirm::DefaultFm => "設為預設",
+                _ => "確定 (Enter)",
             };
             let mut yes = false;
             let mut no = false;
@@ -2173,7 +2453,8 @@ impl App {
                 ui.label(body);
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    let y = ui.add(egui::Button::new(egui::RichText::new("確定 (Enter)").color(Color32::WHITE)).fill(theme::accent(&self.s)).min_size(Vec2::new(110.0, 30.0)));
+                    let fill = if dangerous { Color32::from_rgb(196, 43, 28) } else { theme::accent(&self.s) };
+                    let y = ui.add(egui::Button::new(egui::RichText::new(yes_label).color(Color32::WHITE)).fill(fill).min_size(Vec2::new(110.0, 30.0)));
                     rec(|| "confirm.yes".into(), y.rect);
                     if y.clicked() {
                         yes = true;
@@ -2185,7 +2466,7 @@ impl App {
                     }
                 });
             });
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) && !dangerous && !matches!(self.confirm, Some(Confirm::DefaultFm)) {
                 yes = true;
             }
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
@@ -2205,6 +2486,11 @@ impl App {
                         self.s = Settings { panes, ..Settings::default() };
                         self.status = "已重設為預設值".into();
                     }
+                    Confirm::Purge { items, stage: 0 } => self.confirm = Some(Confirm::Purge { items, stage: 1 }),
+                    Confirm::Purge { items, .. } => self.do_purge(Some(items), ctx),
+                    Confirm::EmptyBin { stage: 0 } => self.confirm = Some(Confirm::EmptyBin { stage: 1 }),
+                    Confirm::EmptyBin { .. } => self.do_purge(None, ctx),
+                    Confirm::DefaultFm => self.set_default_fm(true),
                 }
             } else if no {
                 self.confirm = None;
@@ -2254,7 +2540,7 @@ impl App {
                 Err(_) => String::new(),
             }
         };
-        let (si, di) = (info(&c.src), info(&c.dst));
+        let (si, di) = (c.src_info.clone().unwrap_or_else(|| info(&c.src)), info(&c.dst));
         egui::Window::new("目的地已有同名項目").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).order(egui::Order::Foreground).show(ctx, |ui| {
             ui.label(format!("「{}」已經存在於 {}", name, c.dst.parent().map(|p| p.display().to_string()).unwrap_or_default()));
             egui::Grid::new("cfgrid").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {

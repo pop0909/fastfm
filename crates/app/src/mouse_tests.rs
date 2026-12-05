@@ -44,6 +44,15 @@ impl H {
         h.settle();
         h
     }
+    fn wait_until(&mut self, mut cond: impl FnMut(&mut Self) -> bool) {
+        for _ in 0..500 {
+            if cond(self) {
+                return;
+            }
+            self.frame(vec![]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     fn settle(&mut self) {
         for _ in 0..300 {
             self.frame(vec![]);
@@ -89,6 +98,11 @@ impl H {
     fn click(&mut self, name: &str) {
         let p = self.rect(name).center();
         self.click_at(p, PointerButton::Primary);
+    }
+    /// 點網址列右側空白處（中央可能剛好是路段按鈕，路段寬度隨暫存資料夾名稱而變）
+    fn click_addr(&mut self, name: &str) {
+        let r = self.rect(name);
+        self.click_at(egui::pos2(r.right() - 12.0, r.center().y), PointerButton::Primary);
     }
     fn rclick(&mut self, name: &str) {
         let p = self.rect(name).center();
@@ -1084,6 +1098,7 @@ fn preview_gif_animation_big5_text_and_audio_fallback() {
     h.click("p0.item.song.mp3");
     h.settle();
     assert_eq!(h.app.preview().kind(), crate::preview::Kind::Audio);
+    h.wait_until(|_| testhook::get("preview.play").is_some());
     h.click("preview.play");
     assert!(h.app.preview().player_error().is_some(), "非 Windows／無法播放時顯示訊息，不當機");
     // 關閉預覽窗釋放資源
@@ -1110,4 +1125,280 @@ fn preview_panel_width_stable_with_long_path() {
     let w1 = h.rect("preview.panel").width();
     eprintln!("panel {} {} pref {}", w0, w1, h.app.s.preview_width);
     assert!((w1 - w0).abs() < 2.0, "預覽面板不應被長路徑撐寬：{} -> {}", w0, w1);
+}
+
+// ───────── 本輪新增：分組、額外欄位、本機頁、資源回收筒、預設檔案管理員、文件預覽、真實圖示 ─────────
+
+fn group_labels(t: &Tab) -> Vec<String> {
+    t.groups.iter().map(|g| g.label.clone()).collect()
+}
+
+#[test]
+fn group_by_menu_header_collapse_and_settings_default() {
+    let d = data();
+    std::fs::write(d.path().join("photo.png"), "x").unwrap();
+    let mut h = H::new(d.path(), d.path());
+    // 空白處右鍵 → 分組依據 → 類型
+    let bg = h.rect("p0.bg");
+    h.click_at(Pos2::new(bg.center().x, bg.bottom() - 10.0), PointerButton::Secondary);
+    h.click("menu.bg.分組依據");
+    h.click("menu.group.類型");
+    h.settle();
+    let t = h.tab(0);
+    assert_eq!(t.group_by, GroupBy::Kind);
+    assert!(t.group_explicit);
+    let labels = group_labels(t);
+    assert_eq!(labels[0], "資料夾", "資料夾組排第一：{:?}", labels);
+    assert!(labels.len() >= 3, "{:?}", labels);
+    let n_all = t.view.len();
+    // 第一個項目在標題下方
+    let hdr = h.rect("p0.group.資料夾");
+    let first = h.rect("p0.item.aaa_dir");
+    assert!(first.top() >= hdr.bottom() - 1.0, "項目應在分組標題下方");
+    // 點標題收合：資料夾從 view 移除
+    h.click("p0.group.資料夾");
+    h.settle();
+    assert!(h.tab(0).collapsed.contains("資料夾"));
+    assert_eq!(h.tab(0).view.len(), n_all - 2);
+    assert!(h.tab(0).view.iter().all(|&i| !h.tab(0).entries[i as usize].is_dir));
+    // 收合的組標題還在，點一下展開
+    h.click("p0.group.資料夾");
+    h.settle();
+    assert_eq!(h.tab(0).view.len(), n_all);
+    // 鍵盤移動到下一組時捲動正常（不 panic）
+    for _ in 0..40 {
+        h.key(Key::ArrowDown);
+    }
+    assert!(h.tab(0).cursor.is_some());
+    // 設定的預設分組：套用到沒有自己選過的分頁（右窗格）
+    h.app.s.group_by = GroupBy::Modified.code();
+    h.settle();
+    assert_eq!(h.tab(1).group_by, GroupBy::Modified);
+    assert_eq!(h.tab(0).group_by, GroupBy::Kind, "自己選過的分頁不受預設影響");
+    assert!(group_labels(h.tab(1)).contains(&"今天".to_string()), "{:?}", group_labels(h.tab(1)));
+    // 清單檢視不分組
+    h.app.panes[1].tab_mut().view_mode = ViewMode::List;
+    h.settle();
+    assert!(h.tab(1).groups.is_empty());
+    // 大圖示：分組 + 標題
+    h.app.panes[0].tab_mut().view_mode = ViewMode::Grid;
+    h.settle();
+    assert!(!h.tab(0).groups.is_empty());
+    let hdr = h.rect("p0.group.資料夾");
+    let first = h.rect("p0.item.aaa_dir");
+    assert!(first.top() >= hdr.bottom() - 1.0);
+}
+
+#[test]
+fn extra_columns_from_header_menu_read_image_dimensions() {
+    let d = data();
+    image::RgbaImage::new(7, 3).save(d.path().join("aaa.png")).unwrap();
+    let mut h = H::new(d.path(), d.path());
+    h.rclick("p0.hdr.名稱");
+    h.click("menu.col.尺寸");
+    h.click("menu.col.屬性");
+    h.key(Key::Escape);
+    assert_eq!(h.app.s.columns.extras, vec![13, 12]);
+    let p = d.path().join("aaa.png");
+    let mut dims = None;
+    for _ in 0..200 {
+        h.frame(vec![]);
+        if let Some(pr) = h.app.props.get(&p) {
+            dims = pr.dims.clone();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(dims.as_deref(), Some("7 x 3"));
+    h.rect("p0.hdr.尺寸");
+    h.rect("p0.hdr.屬性");
+    // 也能從設定頁關掉
+    h.app.show_settings = true;
+    h.app.settings_page = SettingsPage::Columns;
+    h.settle();
+    h.click("settings.col.尺寸");
+    assert_eq!(h.app.s.columns.extras, vec![12]);
+}
+
+#[test]
+fn this_pc_page_tiles_and_address_bar() {
+    let d = data();
+    let mut h = H::new(d.path(), d.path());
+    h.click("nav.本機");
+    h.settle();
+    let t = h.tab(0);
+    assert!(platform::is_root_view(&t.path));
+    assert!(!t.drive_info.is_empty(), "應讀到磁碟資訊");
+    let (dp, di) = t.drive_info.iter().next().map(|(a, b)| (a.clone(), b.clone())).unwrap();
+    assert!(di.total.unwrap_or(0) > 0, "容量");
+    assert!(group_labels(t).contains(&"裝置和磁碟機".to_string()), "{:?}", group_labels(t));
+    let name = dp.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dp.display().to_string());
+    let tile = h.rect(&format!("p0.item.{}", name));
+    assert!((tile.height() - crate::pane::TILE_H).abs() < 1.0, "磁碟磚高度");
+    // 雙擊磁碟進入
+    h.dclick(&format!("p0.item.{}", name));
+    h.settle();
+    assert_eq!(h.tab(0).path, dp);
+    // 網址列輸入「本機」回來
+    h.click_addr("p0.addr");
+    h.typ("本機");
+    h.key(Key::Enter);
+    h.settle();
+    assert!(platform::is_root_view(&h.tab(0).path));
+    // UNC 伺服器（非 Windows 會顯示錯誤，但不能卡住或當成一般資料夾）
+    h.click_addr("p0.addr");
+    h.typ(r"\\nas");
+    h.key(Key::Enter);
+    h.settle();
+    assert_eq!(h.tab(0).path, PathBuf::from(r"\\nas"));
+    assert!(!h.tab(0).loading);
+    h.click("p0.up");
+    h.settle();
+    assert!(platform::is_root_view(&h.tab(0).path), "\\\\server 上一層回到本機");
+}
+
+#[test]
+fn recycle_bin_browse_restore_conflict_purge_twice_confirm_and_empty() {
+    use fastfm_core::recycle::FakeBin;
+    let d = data();
+    let store = tempfile::tempdir().unwrap();
+    let fb = Arc::new(FakeBin::new(store.path().to_path_buf()));
+    for (i, n) in ["file01.txt", "file02.txt", "file03.txt"].iter().enumerate() {
+        fb.put(&d.path().join(n), 1_700_000_000 + i as i64).unwrap();
+    }
+    std::fs::write(d.path().join("file02.txt"), "new").unwrap();
+    crate::recyclebin::set_bin(fb.clone());
+    let mut h = H::new(d.path(), d.path());
+    h.settle();
+    // 網址列輸入「資源回收筒」
+    h.click_addr("p0.addr");
+    h.settle();
+    h.typ("資源回收筒");
+    h.key(Key::Enter);
+    h.settle();
+    h.wait_until(|h| h.tab(0).in_bin && h.tab(0).entries.len() == 3);
+    assert!(h.tab(0).in_bin, "path={:?} err={:?} status={} tstatus={} addr={:?} editing={}", h.tab(0).path, h.tab(0).error, h.app.status, h.tab(0).status, h.tab(0).addr, h.tab(0).editing_addr);
+    assert_eq!(h.tab(0).entries.len(), 3);
+    h.rect("p0.hdr.原始位置");
+    h.rect("p0.hdr.刪除日期");
+    // 雙擊不會開啟、Enter 不會進入
+    h.dclick("p0.item.file01.txt");
+    assert!(h.tab(0).in_bin);
+    assert!(!h.app.log_actions.iter().any(|a| a.starts_with("open")));
+    // 右鍵 → 還原
+    h.rclick("p0.item.file01.txt");
+    h.click("menu.還原");
+    h.settle();
+    assert!(d.path().join("file01.txt").exists(), "應還原到原位置");
+    assert_eq!(fb.items.lock().unwrap().len(), 2);
+    assert_eq!(h.tab(0).entries.len(), 2, "回收筒分頁自動重新整理");
+    // 衝突 → 保留兩者
+    h.rclick("p0.item.file02.txt");
+    h.click("menu.還原");
+    h.settle();
+    assert!(h.app.conflict_pending(), "原位置已有同名檔案要詢問");
+    h.click("conflict.keepboth");
+    h.settle();
+    assert_eq!(std::fs::read_to_string(d.path().join("file02.txt")).unwrap(), "new");
+    assert!(d.path().join("file02 (2).txt").exists());
+    // Delete＝永久刪除，要二次確認；Enter 不會直接確認
+    h.click("p0.item.file03.txt");
+    h.key(Key::Delete);
+    assert!(matches!(h.app.confirm, Some(Confirm::Purge { stage: 0, .. })));
+    h.key(Key::Enter);
+    assert!(matches!(h.app.confirm, Some(Confirm::Purge { stage: 0, .. })), "Enter 不能確認永久刪除");
+    h.click("confirm.yes");
+    assert!(matches!(h.app.confirm, Some(Confirm::Purge { stage: 1, .. })), "需要第二次確認");
+    h.click("confirm.no");
+    h.settle();
+    assert_eq!(fb.items.lock().unwrap().len(), 1, "取消後不刪除");
+    h.click("p0.item.file03.txt");
+    h.key(Key::Delete);
+    h.click("confirm.yes");
+    h.settle();
+    h.click("confirm.yes");
+    h.settle();
+    assert_eq!(fb.items.lock().unwrap().len(), 0);
+    // 清空：空白處右鍵 → 清空資源回收筒 → 二次確認
+    fb.put(&d.path().join("file04.txt"), 1_700_000_500).unwrap();
+    fb.put(&d.path().join("file05.txt"), 1_700_000_600).unwrap();
+    h.app.panes[0].tab_mut().reload(&h.ctx.clone());
+    h.settle();
+    let bg = h.rect("p0.bg");
+    h.click_at(Pos2::new(bg.center().x, bg.bottom() - 10.0), PointerButton::Secondary);
+    h.click("menu.bg.清空資源回收筒");
+    assert!(matches!(h.app.confirm, Some(Confirm::EmptyBin { stage: 0 })));
+    h.click("confirm.yes");
+    assert!(matches!(h.app.confirm, Some(Confirm::EmptyBin { stage: 1 })));
+    h.settle();
+    h.click("confirm.yes");
+    h.settle();
+    assert!(fb.items.lock().unwrap().is_empty(), "status={} log={:?}", h.app.status, h.app.log_actions);
+    assert!(h.app.log_actions.iter().any(|a| a == "bin empty"));
+    // 一般資料夾的刪除仍然只送回收筒並確認（不是永久刪除）
+    h.click("nav.本機");
+    h.settle();
+    h.app.panes[0].tab_mut().navigate(d.path().to_path_buf(), &h.ctx.clone());
+    h.settle();
+    h.click("p0.item.file06.txt");
+    h.key(Key::Delete);
+    assert!(matches!(h.app.confirm, Some(Confirm::Trash { .. })));
+    h.click("confirm.no");
+    crate::recyclebin::set_bin(Arc::new(fastfm_core::recycle::SysBin));
+}
+
+#[test]
+fn default_file_manager_toggle_confirm_and_restore() {
+    let appdata = tempfile::tempdir().unwrap();
+    std::env::set_var("APPDATA", appdata.path());
+    let d = data();
+    let mut h = H::new(d.path(), d.path());
+    // 原本的值（例如其他程式設的）
+    h.app.reg.set(r"Software\Classes\Directory\shell", "", "none").unwrap();
+    h.app.show_settings = true;
+    h.app.settings_page = SettingsPage::Behavior;
+    h.settle();
+    h.click("settings.default_fm");
+    assert!(matches!(h.app.confirm, Some(Confirm::DefaultFm)), "啟用前要說明並確認");
+    h.click("confirm.no");
+    assert!(!crate::fmreg::is_enabled(&*h.app.reg));
+    h.click("settings.default_fm");
+    h.click("confirm.yes");
+    h.settle();
+    assert!(crate::fmreg::is_enabled(&*h.app.reg));
+    assert_eq!(h.app.reg.get(r"Software\Classes\Directory\shell", "").as_deref(), Some("fastfm"));
+    assert!(h.app.reg.get(r"Software\Classes\Directory\shell\fastfm\command", "").unwrap().ends_with("\"%1\""));
+    assert!(crate::fmreg::backup_file().starts_with(appdata.path()) && crate::fmreg::backup_file().exists(), "要先備份原值");
+    h.click("settings.restore_explorer");
+    h.settle();
+    assert!(!crate::fmreg::is_enabled(&*h.app.reg), "status={} log={:?}", h.app.status, h.app.log_actions);
+    assert_eq!(h.app.reg.get(r"Software\Classes\Directory\shell", "").as_deref(), Some("none"), "還原成原本的值");
+    assert!(h.app.reg.get(r"Software\Classes\Directory\shell\fastfm\command", "").is_none());
+    assert!(!crate::fmreg::backup_file().exists());
+    std::env::remove_var("APPDATA");
+}
+
+#[test]
+fn document_preview_falls_back_to_open_button_and_icons_toggle() {
+    let d = data();
+    std::fs::write(d.path().join("report.docx"), b"PK\x03\x04 not really").unwrap();
+    let mut h = H::new(d.path(), d.path());
+    h.app.s.show_preview = true;
+    h.settle();
+    h.click("p0.item.report.docx");
+    h.settle();
+    assert_eq!(h.app.preview().path.as_deref(), Some(d.path().join("report.docx").as_path()));
+    if !cfg!(windows) {
+        assert!(h.app.preview().handler.is_none());
+    }
+    h.rect("preview.open");
+    // 設定 → 外觀 → 關閉真實圖示
+    h.app.show_settings = true;
+    h.app.settings_page = SettingsPage::Look;
+    h.settle();
+    assert!(h.app.s.shell_icons);
+    h.click("settings.shell_icons");
+    assert!(!h.app.s.shell_icons);
+    h.click("settings.shell_icons");
+    assert!(h.app.s.shell_icons);
 }

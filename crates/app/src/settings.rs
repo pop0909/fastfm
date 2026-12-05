@@ -38,11 +38,30 @@ pub struct Columns {
     pub w_kind: f32,
     pub w_size: f32,
     pub w_dir: f32,
+    /// 額外欄位（代號見 EXTRA_COLS），依加入順序顯示
+    pub extras: Vec<u8>,
+    /// 額外欄位寬度（代號 10..=17 → 索引 0..=7）
+    pub w_extra: [f32; 8],
+}
+
+/// 額外欄位：(代號, 標題, 預設寬)
+pub const EXTRA_COLS: [(u8, &str, f32); 8] = [
+    (10, "建立日期", 150.0),
+    (11, "存取日期", 150.0),
+    (12, "屬性", 64.0),
+    (13, "尺寸", 100.0),
+    (14, "長度", 80.0),
+    (15, "位元速率", 90.0),
+    (16, "作者", 140.0),
+    (17, "標題", 160.0),
+];
+pub fn extra_label(code: u8) -> &'static str {
+    EXTRA_COLS.iter().find(|c| c.0 == code).map(|c| c.1).unwrap_or("?")
 }
 
 impl Default for Columns {
     fn default() -> Self {
-        Columns { modified: true, kind: true, size: true, w_modified: 150.0, w_kind: 90.0, w_size: 90.0, w_dir: 260.0 }
+        Columns { modified: true, kind: true, size: true, w_modified: 150.0, w_kind: 90.0, w_size: 90.0, w_dir: 260.0, extras: vec![], w_extra: EXTRA_COLS.map(|c| c.2) }
     }
 }
 
@@ -97,6 +116,12 @@ pub struct Settings {
     /// 每個資料夾各自記住檢視與排序
     pub remember_folder_view: bool,
     pub folder_views: BTreeMap<String, FolderView>,
+    /// 使用 Windows 真實檔案圖示（關閉＝內建向量圖示）
+    pub shell_icons: bool,
+    /// 預設分組（GroupBy 代號：0 無、1 名稱、2 類型、3 修改日期、4 大小）
+    pub group_by: u8,
+    /// 文件預覽使用系統預覽處理常式（Office 等）
+    pub preview_handlers: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -141,6 +166,9 @@ impl Default for Settings {
             icon_size: 72.0,
             remember_folder_view: false,
             folder_views: BTreeMap::new(),
+            shell_icons: true,
+            group_by: 0,
+            preview_handlers: true,
         }
     }
 }
@@ -163,6 +191,12 @@ impl Settings {
         s.nav_width = s.nav_width.clamp(120.0, 500.0);
         s.preview_width = s.preview_width.clamp(180.0, 900.0);
         s.icon_size = s.icon_size.clamp(32.0, 256.0);
+        s.group_by = s.group_by.min(4);
+        s.columns.extras.retain(|c| (10..=17).contains(c));
+        s.columns.extras.dedup();
+        for w in s.columns.w_extra.iter_mut() {
+            *w = w.clamp(40.0, 600.0);
+        }
         s
     }
     pub fn save(&self) -> Result<(), String> {

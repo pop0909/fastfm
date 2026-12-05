@@ -3,26 +3,26 @@
 use eframe::egui::Rect;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
 
 pub static ENABLED: AtomicBool = AtomicBool::new(false);
-static RECTS: Mutex<Option<HashMap<String, Rect>>> = Mutex::new(None);
+// 每個執行緒各自一份：平行跑的測試不會互相覆蓋座標
+thread_local! {
+    static RECTS: std::cell::RefCell<HashMap<String, Rect>> = std::cell::RefCell::new(HashMap::new());
+}
 
 #[inline]
 pub fn rec(name: impl FnOnce() -> String, r: Rect) {
     if ENABLED.load(Ordering::Relaxed) {
-        RECTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(name(), r);
+        RECTS.with(|m| m.borrow_mut().insert(name(), r));
     }
 }
 
 #[allow(dead_code)]
 pub fn get(name: &str) -> Option<Rect> {
-    RECTS.lock().unwrap().as_ref().and_then(|m| m.get(name).copied())
+    RECTS.with(|m| m.borrow().get(name).copied())
 }
 
 #[allow(dead_code)]
 pub fn clear() {
-    if let Some(m) = RECTS.lock().unwrap().as_mut() {
-        m.clear();
-    }
+    RECTS.with(|m| m.borrow_mut().clear());
 }

@@ -59,11 +59,12 @@ pub fn nav_ui(ui: &mut Ui, items: &NavItems, s: &Settings, current: &Path, reqs:
             let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), s.row_height + 2.0), Sense::click());
             rec(|| format!("nav.{}", label), r);
             let p = ui.painter();
-            let cur = !path.as_os_str().is_empty() && current == path;
+            let cur = current == path;
+            let real = !platform::is_virtual(path);
             let payload = egui::DragAndDrop::payload::<DragPayload>(ui.ctx());
             let mut hl = false;
             if let Some(pl) = &payload {
-                if resp.contains_pointer() && !path.as_os_str().is_empty() && pl.paths.iter().all(|x| x.parent() != Some(path) && !path.starts_with(x)) {
+                if resp.contains_pointer() && real && pl.paths.iter().all(|x| x.parent() != Some(path) && !path.starts_with(x)) {
                     hl = true;
                     if let Some(pl) = resp.dnd_release_payload::<DragPayload>() {
                         let mov = drop_is_move(ui.ctx(), &pl.paths, path);
@@ -87,7 +88,7 @@ pub fn nav_ui(ui: &mut Ui, items: &NavItems, s: &Settings, current: &Path, reqs:
             if resp.clicked() {
                 reqs.push(NavReq::Go(path.to_path_buf()));
             }
-            if resp.middle_clicked() && !path.as_os_str().is_empty() {
+            if resp.middle_clicked() && real {
                 reqs.push(NavReq::NewTab(path.to_path_buf()));
             }
             let path = path.to_path_buf();
@@ -98,7 +99,12 @@ pub fn nav_ui(ui: &mut Ui, items: &NavItems, s: &Settings, current: &Path, reqs:
                     reqs.push(NavReq::Go(path.clone()));
                     ui.close_menu();
                 }
-                if !path.as_os_str().is_empty() {
+                if !real {
+                    if ui.button(format!("{}  在新分頁開啟", ph::PLUS)).clicked() {
+                        reqs.push(NavReq::NewTab(path.clone()));
+                        ui.close_menu();
+                    }
+                } else {
                     if ui.button(format!("{}  在新分頁開啟", ph::PLUS)).clicked() {
                         reqs.push(NavReq::NewTab(path.clone()));
                         ui.close_menu();
@@ -144,12 +150,11 @@ pub fn nav_ui(ui: &mut Ui, items: &NavItems, s: &Settings, current: &Path, reqs:
             }
         }
         section(ui, "本機");
-        if cfg!(windows) {
-            entry(ui, ph::COMPUTER_TOWER, vis.text_color(), false, "本機", Path::new(""), None, reqs, actions);
-        }
+        entry(ui, ph::COMPUTER_TOWER, vis.text_color(), false, "本機", Path::new(""), None, reqs, actions);
         for d in &items.drives {
             let label = d.display().to_string();
             entry(ui, ph::HARD_DRIVE, vis.text_color(), false, &label, d, None, reqs, actions);
         }
+        entry(ui, ph::TRASH, vis.text_color(), false, "資源回收筒", Path::new(platform::BIN_PATH), None, reqs, actions);
     });
 }
