@@ -92,22 +92,37 @@ pub fn filetime_to_unix(ft: u64) -> i64 {
 
 #[cfg(not(windows))]
 pub fn read_dir_fast(dir: &Path) -> std::io::Result<Vec<RawEnt>> {
+    read_dir_opt(dir, true)
+}
+
+/// meta=false 時只用 d_type，不逐檔 stat（大小與日期未知，給只比對名稱的掃描用）。
+#[cfg(not(windows))]
+pub fn read_dir_opt(dir: &Path, meta: bool) -> std::io::Result<Vec<RawEnt>> {
     let mut out = Vec::new();
     for de in std::fs::read_dir(dir)? {
         let Ok(de) = de else { continue };
         let name = de.file_name().to_string_lossy().into_owned();
-        let Ok(md) = de.metadata() else { continue };
-        let ft = md.file_type();
+        let (ft, size, mtime) = if meta {
+            let Ok(md) = de.metadata() else { continue };
+            (md.file_type(), md.len(), md.modified().map(crate::util::unix_secs).unwrap_or(i64::MIN))
+        } else {
+            let Ok(ft) = de.file_type() else { continue };
+            (ft, 0, i64::MIN)
+        };
         out.push(RawEnt {
             hidden: name.starts_with('.'),
             name,
             is_dir: ft.is_dir(),
             reparse: ft.is_symlink(),
-            size: if ft.is_dir() { 0 } else { md.len() },
-            mtime: md.modified().map(crate::util::unix_secs).unwrap_or(i64::MIN),
+            size: if ft.is_dir() { 0 } else { size },
+            mtime,
         });
     }
     Ok(out)
+}
+#[cfg(windows)]
+pub fn read_dir_opt(dir: &Path, _meta: bool) -> std::io::Result<Vec<RawEnt>> {
+    read_dir_fast(dir)
 }
 
 /// 單一路徑的資訊（不跟隨連結）。
@@ -151,6 +166,8 @@ pub struct WalkOpts<'a> {
     /// 已列舉的項目數（給進度顯示）
     pub counter: &'a AtomicU64,
     pub threads: usize,
+    /// 是否需要大小與日期（Windows 一律免費取得；Linux 為 false 時不 stat）
+    pub meta: bool,
 }
 
 impl WalkOpts<'_> {
@@ -201,7 +218,7 @@ where
     if ctx.opts.cancel.load(Ordering::Relaxed) {
         return;
     }
-    let ents = match read_dir_fast(&dir) {
+    let ents = match read_dir_opt(&dir, ctx.opts.meta) {
         Ok(e) => e,
         Err(_) => {
             ctx.errors.fetch_add(1, Ordering::Relaxed);
@@ -248,7 +265,7 @@ mod tests {
         let c = AtomicU64::new(0);
         let k = AtomicBool::new(false);
         let ex = vec![norm_key(&r.join("skip"))];
-        let opts = WalkOpts { excludes: &ex, cancel: &k, counter: &c, threads: 4 };
+        let opts = WalkOpts { excludes: &ex, cancel: &k, counter: &c, threads: 4, meta: true };
         let files = Mutex::new(Vec::new());
         let (dirs, errs) = par_walk(r, &opts, |dir, _, ents, _| {
             for e in ents {

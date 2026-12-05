@@ -955,7 +955,7 @@ mod tests {
             T { _d: d, r, k: AtomicBool::new(false), c: AtomicU64::new(0), ex: vec![] }
         }
         fn opts(&self) -> WalkOpts<'_> {
-            WalkOpts { excludes: &self.ex, cancel: &self.k, counter: &self.c, threads: 4 }
+            WalkOpts { excludes: &self.ex, cancel: &self.k, counter: &self.c, threads: 4, meta: true }
         }
         fn mk(&self, rel: &str, data: &str) {
             let p = self.r.join(rel);

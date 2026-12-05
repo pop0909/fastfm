@@ -110,7 +110,71 @@ pub fn search_stream(
 }
 
 /// 同 search_stream，另外套用大小／日期／類型／只要資料夾篩選。
+/// 使用 walk::par_walk（Windows 上 FindFirstFileExW 大批次取回，名稱、大小、日期一次拿到，不再逐檔 stat）。
 pub fn search_stream_filtered(
+    root: &Path,
+    q: &SearchQuery,
+    filter: &EntryFilter,
+    cancel: &AtomicBool,
+    max_results: u64,
+    sink: &(dyn Fn(Vec<Entry>) + Sync),
+) -> Result<SearchStats, String> {
+    let matcher = Matcher::new(q)?;
+    let t0 = Instant::now();
+    let scanned = AtomicU64::new(0);
+    let matched = AtomicU64::new(0);
+    // 使用者取消或結果已滿時停止走訪（每列舉完一個資料夾檢查一次）
+    let any = AtomicBool::new(cancel.load(Ordering::Relaxed));
+    let pending: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+    let last_flush = Mutex::new(Instant::now());
+    // 只有篩選大小／日期時才需要每筆的中繼資料；Windows 上本來就免費
+    let need_meta = filter.min_size.is_some() || filter.max_size.is_some() || filter.after.is_some() || filter.before.is_some();
+    let opts = crate::walk::WalkOpts { excludes: &[], cancel: &any, counter: &scanned, threads: crate::walk::WalkOpts::default_threads(), meta: need_meta || cfg!(windows) };
+    let lazy_meta = !opts.meta;
+    crate::walk::par_walk(root, &opts, |dir, _, ents, _| {
+        if cancel.load(Ordering::Relaxed) {
+            any.store(true, Ordering::Relaxed);
+            return;
+        }
+        let mut local = Vec::new();
+        for e in ents {
+            if matcher.is_match(&e.name) && !filter.quick_reject(e.is_dir) && filter.matches_parts(&e.name, e.is_dir, e.size, e.mtime) {
+                let p = dir.join(&e.name);
+                if lazy_meta {
+                    // 只對符合的項目補 stat
+                    if let Some(en) = Entry::from_path(p) {
+                        local.push(en);
+                    }
+                } else {
+                    local.push(Entry { path: p.into_boxed_path(), is_dir: e.is_dir, size: e.size, modified: e.mtime, hidden: e.hidden });
+                }
+            }
+        }
+        if local.is_empty() {
+            return;
+        }
+        let m = matched.fetch_add(local.len() as u64, Ordering::Relaxed) + local.len() as u64;
+        if m >= max_results {
+            any.store(true, Ordering::Relaxed);
+        }
+        let mut p = pending.lock().unwrap();
+        p.append(&mut local);
+        let mut lf = last_flush.lock().unwrap();
+        if lf.elapsed() > Duration::from_millis(60) {
+            *lf = Instant::now();
+            sink(std::mem::take(&mut *p));
+        }
+    });
+    let rest = std::mem::take(&mut *pending.lock().unwrap());
+    if !rest.is_empty() {
+        sink(rest);
+    }
+    Ok(SearchStats { scanned: scanned.load(Ordering::Relaxed), matched: matched.load(Ordering::Relaxed), elapsed: t0.elapsed() })
+}
+
+/// 舊版（ignore 走訪 + 逐檔 metadata），只留給效能比較。
+#[doc(hidden)]
+pub fn search_stream_legacy(
     root: &Path,
     q: &SearchQuery,
     filter: &EntryFilter,
