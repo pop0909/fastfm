@@ -122,6 +122,16 @@ pub struct Settings {
     pub group_by: u8,
     /// 文件預覽使用系統預覽處理常式（Office 等）
     pub preview_handlers: bool,
+    /// 全磁碟檔名索引
+    pub index_enabled: bool,
+    /// 需要時才載入索引（第一次搜尋時）
+    pub index_lazy: bool,
+    /// 要建立索引的磁碟（空＝所有固定磁碟）
+    pub index_roots: Vec<String>,
+    /// 排除的資料夾
+    pub index_excludes: Vec<String>,
+    /// 以系統管理員執行時使用 NTFS 主檔案表與 USN Journal
+    pub index_mft: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -169,6 +179,11 @@ impl Default for Settings {
             shell_icons: true,
             group_by: 0,
             preview_handlers: true,
+            index_enabled: true,
+            index_lazy: false,
+            index_roots: vec![],
+            index_excludes: vec![],
+            index_mft: false,
         }
     }
 }

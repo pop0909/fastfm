@@ -12,7 +12,7 @@ use crate::theme;
 use crate::thumbs::{wants_thumb, Thumbs};
 use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use egui_phosphor::regular as ph;
-use fastfm_core::index::FileIndex;
+use crate::idxsvc::IndexHandle;
 use fastfm_core::listing::{list_dir_stream, sorted_indices, Entry, ListMsg, SortKey};
 use fastfm_core::archive::{split_zip_path, ZipIndex};
 use fastfm_core::filter::{EntryFilter, KindCat};
@@ -28,6 +28,8 @@ pub enum Msg {
     List(ListMsg),
     Found(Vec<Entry>),
     SearchDone(Result<SearchStats, String>),
+    /// 索引搜尋完成：(符合總數, 顯示數, 索引項目數, 耗時 ms, 是否為內容搜尋)
+    IndexDone { total: usize, shown: usize, items: usize, ms: f64 },
     Zip(Arc<ZipIndex>),
     /// 本機：常用資料夾 + 磁碟資訊
     Root(Vec<PathBuf>, Vec<DriveInfo>),
@@ -40,6 +42,8 @@ pub const GROUP_HDR_H: f32 = 30.0;
 /// 本機頁磁碟磚高度
 pub const TILE_H: f32 = 68.0;
 pub const TILE_W: f32 = 290.0;
+/// 一次最多顯示的搜尋結果
+pub const SEARCH_LIMIT: usize = 100_000;
 
 /// 拖曳中的分頁
 pub struct TabDrag {
@@ -154,6 +158,8 @@ pub struct Tab {
     pub search_text: String,
     pub search_regex: bool,
     pub use_index: bool,
+    /// 邊打邊搜尋：這個時間到了就用索引重新搜尋
+    pub live_due: Option<Instant>,
     pub mode: Mode,
     pub search_root: PathBuf,
     t0: Instant,
@@ -230,7 +236,8 @@ impl Tab {
             status: String::new(),
             search_text: String::new(),
             search_regex: false,
-            use_index: false,
+            use_index: true,
+            live_due: None,
             mode: Mode::Dir,
             search_root: PathBuf::new(),
             t0: Instant::now(),
@@ -505,7 +512,7 @@ impl Tab {
         e.is_dir || fastfm_core::archive::is_zip_name(&e.path) && std::fs::metadata(&e.path).map(|m| m.is_file()).unwrap_or(false)
     }
 
-    pub fn start_search(&mut self, ctx: &egui::Context, index: Option<Arc<FileIndex>>) {
+    pub fn start_search(&mut self, ctx: &egui::Context, index: Option<IndexHandle>) {
         let q = SearchQuery {
             pattern: self.search_text.clone(),
             mode: if self.search_regex { fastfm_core::search::MatchMode::Regex } else { fastfm_core::search::MatchMode::Substring },
@@ -516,8 +523,8 @@ impl Tab {
             return;
         }
         let root = if self.mode == Mode::Search { self.search_root.clone() } else { self.path.clone() };
-        if platform::is_root_view(&root) {
-            self.status = "請先進入一個磁碟或資料夾再搜尋".into();
+        if platform::is_bin(&root) || fastfm_core::unc::parse_unc(&root.to_string_lossy()).map(|u| u.is_server_only()).unwrap_or(false) {
+            self.status = "這裡不支援搜尋".into();
             return;
         }
         if self.in_zip {
@@ -539,37 +546,68 @@ impl Tab {
         self.mode = Mode::Search;
         self.search_root = root.clone();
         self.loading = true;
+        self.live_due = None;
         self.status = "搜尋中…".into();
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         let c = self.cancel.clone();
         let ctx2 = ctx.clone();
-        let idx = index.filter(|i| self.use_index && root.starts_with(&i.root) && !content && filter.is_empty());
+        let idx = index.filter(|h| self.use_index && h.is_ready());
+        let all = platform::is_root_view(&root);
         std::thread::spawn(move || {
-            if let Some(idx) = idx {
-                let t0 = Instant::now();
-                let m = Matcher::new(&q).unwrap();
-                let hits: Vec<PathBuf> = idx.search(&m, 200_000).into_iter().filter(|p| p.starts_with(&root)).collect();
-                use rayon::prelude::*;
-                let ents: Vec<Entry> = hits.into_par_iter().filter_map(Entry::from_path).collect();
-                let n = ents.len() as u64;
-                let _ = tx.send(Msg::Found(ents));
-                let _ = tx.send(Msg::SearchDone(Ok(SearchStats { scanned: idx.len() as u64, matched: n, elapsed: t0.elapsed() })));
-            } else {
-                let tx2 = std::sync::Mutex::new(tx.clone());
-                let ctx3 = ctx2.clone();
-                let sink = move |b| {
-                    let _ = tx2.lock().unwrap().send(Msg::Found(b));
-                    ctx3.request_repaint();
-                };
-                let r = if content {
-                    let cq = fastfm_core::content::ContentQuery::new(&q.pattern);
-                    fastfm_core::content::content_search_stream(&root, &cq, &filter, &c, 100_000, &sink)
-                } else {
-                    search_stream_filtered(&root, &q, &filter, &c, 500_000, &sink)
-                };
-                let _ = tx.send(Msg::SearchDone(r));
+            let tx2 = std::sync::Mutex::new(tx.clone());
+            let ctx3 = ctx2.clone();
+            let sink = move |b| {
+                let _ = tx2.lock().unwrap().send(Msg::Found(b));
+                ctx3.request_repaint();
+            };
+            let scope = if all { None } else { Some(root.as_path()) };
+            // 1. 索引（就緒且搜尋位置在索引範圍內）
+            if let Some(h) = idx {
+                let g = h.shared.read().unwrap();
+                if content {
+                    if let Ok(files) = g.list_files(scope, &filter, 2_000_000, &c) {
+                        drop(g);
+                        let cq = fastfm_core::content::ContentQuery::new(&q.pattern);
+                        let r = fastfm_core::content::content_search_entries(files.ents, &cq, &c, 100_000, &sink);
+                        let _ = tx.send(Msg::SearchDone(r));
+                        ctx2.request_repaint();
+                        return;
+                    }
+                } else if let Ok(out) = g.search(&q, scope, &filter, SEARCH_LIMIT, &c) {
+                    let items = g.len();
+                    drop(g);
+                    let (total, shown, ms) = (out.total, out.ents.len(), out.elapsed.as_secs_f64() * 1000.0);
+                    let _ = tx.send(Msg::Found(out.ents));
+                    let _ = tx.send(Msg::IndexDone { total, shown, items, ms });
+                    ctx2.request_repaint();
+                    return;
+                }
             }
+            // 2. 直接掃描（本機＝所有固定磁碟）
+            let roots = if all { crate::idxsvc::fixed_drives() } else { vec![root.clone()] };
+            let mut tot = SearchStats::default();
+            let mut err = None;
+            for r in roots {
+                let res = if content {
+                    let cq = fastfm_core::content::ContentQuery::new(&q.pattern);
+                    fastfm_core::content::content_search_stream(&r, &cq, &filter, &c, 100_000, &sink)
+                } else {
+                    search_stream_filtered(&r, &q, &filter, &c, SEARCH_LIMIT as u64, &sink)
+                };
+                match res {
+                    Ok(s) => {
+                        tot.scanned += s.scanned;
+                        tot.matched += s.matched;
+                        tot.elapsed += s.elapsed;
+                    }
+                    Err(e) => err = Some(e),
+                }
+            }
+            let _ = tx.send(Msg::SearchDone(match err {
+                Some(e) if tot.scanned == 0 => Err(e),
+                _ => Ok(tot),
+            }));
             ctx2.request_repaint();
         });
     }
@@ -668,6 +706,17 @@ impl Tab {
                             }
                         }
                         self.rebuild_view();
+                    }
+                    Msg::IndexDone { total, shown, items, ms } => {
+                        done = true;
+                        self.loading = false;
+                        self.rebuild_view();
+                        self.status = if total > shown {
+                            format!("找到 {} 項，顯示前 {} 項（索引 {} 項・{:.0} ms）", total, shown, items, ms)
+                        } else {
+                            format!("找到 {} 項（索引 {} 項・{:.0} ms）", total, items, ms)
+                        };
+                        crate::log(&format!("index-search '{}' root={} total={} items={} ms={:.1}", self.search_text, self.search_root.display(), total, items, ms));
                     }
                     Msg::SearchDone(r) => {
                         done = true;
@@ -2055,7 +2104,7 @@ impl Pane {
     }
 
     /// 導覽列：上一頁／下一頁／上一層／重新整理 ＋ 麵包屑網址列 ＋ 搜尋框
-    pub fn nav_ui(&mut self, ui: &mut Ui, pid: usize, s: &Settings, has_index: bool, index: Option<Arc<FileIndex>>, actions: &mut Vec<Action>) {
+    pub fn nav_ui(&mut self, ui: &mut Ui, pid: usize, s: &Settings, has_index: bool, index: Option<IndexHandle>, actions: &mut Vec<Action>) {
         let ctx = ui.ctx().clone();
         let t = self.tab_mut();
         ui.horizontal(|ui| {
@@ -2099,6 +2148,20 @@ impl Pane {
                 t.filter = t.search_text.clone();
                 t.rebuild_view();
             }
+            // 索引就緒時：搜尋結果頁或「本機」頁邊打字邊搜尋
+            if resp.changed() && has_index && t.use_index && !t.filter_ui.content && (t.mode == Mode::Search || platform::is_root_view(&t.path)) {
+                t.live_due = Some(Instant::now() + Duration::from_millis(120));
+            }
+            if let Some(d) = t.live_due {
+                if Instant::now() >= d {
+                    t.live_due = None;
+                    if !t.search_text.trim().is_empty() || t.filter_ui.active() {
+                        t.start_search(&ctx, index.clone());
+                    }
+                } else {
+                    ctx.request_repaint_after(d - Instant::now());
+                }
+            }
             if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && (!t.search_text.is_empty() || t.filter_ui.active()) {
                 t.start_search(&ctx, index.clone());
             }
@@ -2140,7 +2203,8 @@ impl Pane {
                 t.search_regex = !t.search_regex;
             }
             if has_index {
-                let ix = ui.add(egui::Button::new(ph::LIGHTNING).selected(t.use_index).min_size(Vec2::new(28.0, 30.0))).on_hover_text("使用索引搜尋（極快）");
+                let ix = ui.add(egui::Button::new(ph::LIGHTNING).selected(t.use_index).min_size(Vec2::new(28.0, 30.0))).on_hover_text("使用搜尋索引（即時；關閉＝直接掃描磁碟）");
+                rec(|| format!("p{}.use_index", pid), ix.rect);
                 if ix.clicked() {
                     t.use_index = !t.use_index;
                 }

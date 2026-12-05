@@ -1402,3 +1402,149 @@ fn document_preview_falls_back_to_open_button_and_icons_toggle() {
     h.click("settings.shell_icons");
     assert!(h.app.s.shell_icons);
 }
+
+fn idx_data() -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    for i in 0..20 {
+        let sub = d.path().join(format!("專案{:02}", i));
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join(format!("報告{:02}.txt", i)), format!("內容 {}", i)).unwrap();
+        std::fs::write(sub.join(format!("Photo{:02}.JPG", i)), "x").unwrap();
+    }
+    std::fs::write(d.path().join("專案03").join("吳家文件.docx"), "吳").unwrap();
+    std::fs::write(d.path().join("專案07").join("吳某筆記.txt"), "needle here").unwrap();
+    d
+}
+
+fn names(t: &Tab) -> Vec<String> {
+    let mut v: Vec<String> = t.entries.iter().map(|e| e.name().into_owned()).collect();
+    v.sort();
+    v
+}
+
+fn idx_ready(h: &mut H) {
+    h.wait_until(|h| h.app.idx.is_ready() && h.app.idx.status().phase == crate::idxsvc::Phase::Ready);
+    assert!(h.app.idx.is_ready(), "索引要建好：{:?}", h.app.idx.status().phase);
+}
+
+#[test]
+fn index_search_root_view_subtree_live_typing_and_content() {
+    let d = idx_data();
+    let store = tempfile::tempdir().unwrap();
+    let mut h = H::new(d.path(), d.path());
+    let ctx = h.ctx.clone();
+    h.app.enable_index_for_test(vec![d.path().to_path_buf()], store.path().join("files.idx"), &ctx);
+    idx_ready(&mut h);
+    assert!(store.path().join("files.idx").exists(), "建好要存檔");
+    // 1. 「本機」直接搜尋（以前會被擋）→ 用索引
+    h.click("nav.本機");
+    h.settle();
+    assert!(platform::is_root_view(&h.tab(0).path));
+    h.click("p0.search");
+    h.typ("吳"); // 不按 Enter：索引就緒時邊打邊出
+    h.wait_until(|h| h.tab(0).mode == Mode::Search && !h.tab(0).loading && h.tab(0).live_due.is_none());
+    assert_eq!(h.tab(0).mode, Mode::Search);
+    assert_eq!(names(h.tab(0)), vec!["吳家文件.docx", "吳某筆記.txt"]);
+    assert!(h.tab(0).status.contains("索引"), "{}", h.tab(0).status);
+    // 2. 邊打邊出：再打一個字
+    h.typ("家");
+    h.wait_until(|h| !h.tab(0).loading && h.tab(0).live_due.is_none() && h.tab(0).entries.len() == 1);
+    assert_eq!(names(h.tab(0)), vec!["吳家文件.docx"]);
+    // 3. 子資料夾內搜尋只找該子樹；不分大小寫、萬用字元
+    let sub = d.path().join("專案05");
+    h.click_addr("p1.addr");
+    h.typ(&sub.display().to_string());
+    h.key(Key::Enter);
+    h.settle();
+    h.click("p1.search");
+    h.typ("*.jpg");
+    h.key(Key::Enter);
+    h.settle();
+    assert_eq!(names(h.tab(1)), vec!["Photo05.JPG"]);
+    // 4. 內容搜尋也走索引的檔案清單
+    h.app.panes[0].tab_mut().search_text.clear();
+    h.click("nav.本機");
+    h.settle();
+    h.click("p0.filter");
+    h.click("p0.filter.content");
+    h.key(Key::Escape);
+    h.click("p0.search");
+    h.typ("needle");
+    h.key(Key::Enter);
+    h.settle();
+    assert_eq!(names(h.tab(0)), vec!["吳某筆記.txt"]);
+    // 5. 關掉閃電＝直接掃描（結果相同，狀態列不提索引）
+    h.app.panes[0].tab_mut().filter_ui.content = false;
+    h.app.panes[0].tab_mut().use_index = false;
+    let sub3 = d.path().join("專案03");
+    h.click_addr("p0.addr");
+    h.typ(&sub3.display().to_string());
+    h.key(Key::Enter);
+    h.settle();
+    h.click("p0.search");
+    h.keym(Modifiers::CTRL, Key::A);
+    h.typ("吳");
+    h.key(Key::Enter);
+    h.settle();
+    assert_eq!(names(h.tab(0)), vec!["吳家文件.docx"]);
+    assert!(h.tab(0).status.contains("掃描"), "{}", h.tab(0).status);
+    h.app.idx.stop();
+}
+
+#[test]
+fn index_follows_file_changes_and_settings_page() {
+    let d = idx_data();
+    let store = tempfile::tempdir().unwrap();
+    let mut h = H::new(d.path(), d.path());
+    let ctx = h.ctx.clone();
+    h.app.enable_index_for_test(vec![d.path().to_path_buf()], store.path().join("files.idx"), &ctx);
+    idx_ready(&mut h);
+    let find = |h: &H, q: &str| -> Vec<String> {
+        let hd = h.app.idx.handle();
+        let g = hd.shared.read().unwrap();
+        let q = fastfm_core::search::SearchQuery { pattern: q.into(), mode: fastfm_core::search::MatchMode::Substring, case_sensitive: false };
+        let out = g.search(&q, None, &fastfm_core::filter::EntryFilter::default(), 100, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        let mut v: Vec<String> = out.ents.iter().map(|e| e.name().into_owned()).collect();
+        v.sort();
+        v
+    };
+    // 監看：新增、改名、刪除、整個資料夾搬走
+    std::fs::write(d.path().join("專案01").join("吳新增.md"), "x").unwrap();
+    for _ in 0..400 {
+        if find(&h, "吳新增").len() == 1 { break; }
+        h.frame(vec![]);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(find(&h, "吳新增"), vec!["吳新增.md"], "新增的檔案要即時進索引");
+    std::fs::rename(d.path().join("專案01").join("吳新增.md"), d.path().join("專案01").join("吳改名.md")).unwrap();
+    std::fs::remove_file(d.path().join("專案03").join("吳家文件.docx")).unwrap();
+    std::fs::rename(d.path().join("專案07"), d.path().join("搬走07")).unwrap();
+    for _ in 0..400 {
+        if find(&h, "吳") == vec!["吳改名.md", "吳某筆記.txt"] && find(&h, "搬走07").len() == 1 { break; }
+        h.frame(vec![]);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(find(&h, "吳"), vec!["吳改名.md", "吳某筆記.txt"]);
+    assert_eq!(find(&h, "搬走07"), vec!["搬走07"]);
+    // 設定頁：狀態、需要時才載入、重建
+    h.app.show_settings = true;
+    h.app.settings_page = SettingsPage::Index;
+    h.settle();
+    let _ = h.rect("settings.index_status");
+    h.click("settings.index_lazy");
+    h.settle();
+    assert!(h.app.s.index_lazy && h.app.idx.cfg.lazy);
+    h.click("settings.index_lazy");
+    h.settle();
+    assert!(!h.app.s.index_lazy);
+    h.click("settings.index_rebuild");
+    h.frame(vec![]);
+    idx_ready(&mut h);
+    assert_eq!(find(&h, "吳"), vec!["吳改名.md", "吳某筆記.txt"], "重建後一致");
+    // 關閉索引 → 搜尋退回掃描
+    h.click("settings.index_enabled");
+    h.settle();
+    h.wait_until(|h| !h.app.idx.running());
+    assert!(!h.app.idx.is_ready());
+    h.app.idx.stop();
+}

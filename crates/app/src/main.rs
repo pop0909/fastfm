@@ -20,6 +20,7 @@ mod props;
 mod recyclebin;
 mod winshell;
 mod prevhost;
+mod idxsvc;
 
 use eframe::egui;
 

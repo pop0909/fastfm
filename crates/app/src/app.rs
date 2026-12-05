@@ -13,12 +13,12 @@ use crate::props::PropCache;
 use fastfm_core::defaultfm::Registry;
 use fastfm_core::group::GroupBy;
 use fastfm_core::recycle::BinItem;
-use crate::tools::{DupesTool, IndexJob, RenameTool, SpaceTool, ToolReq};
+use crate::tools::{DupesTool, RenameTool, SpaceTool, ToolReq};
+use crate::idxsvc::{IndexCfg, IndexHandle, IndexSvc, Phase};
 use crate::Args;
 use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke, Vec2};
 use egui_phosphor::regular as ph;
 use fastfm_core::fsops;
-use fastfm_core::index::FileIndex;
 use fastfm_core::listing::SortKey;
 use fastfm_core::util::format_size;
 use std::collections::HashMap;
@@ -117,6 +117,7 @@ enum SettingsPage {
     Layout,
     Columns,
     Behavior,
+    Index,
     Keys,
     About,
 }
@@ -137,8 +138,11 @@ pub struct App {
     rename_tool: RenameTool,
     dupes: DupesTool,
     space: SpaceTool,
-    index: Option<Arc<FileIndex>>,
-    index_job: IndexJob,
+    pub(crate) idx: IndexSvc,
+    /// 索引設定頁的草稿（磁碟、排除資料夾），按「套用」才生效
+    idx_draft: Option<(Vec<String>, String)>,
+    idx_drives: Vec<PathBuf>,
+    idx_test: bool,
     ops_rx: Option<mpsc::Receiver<OpDone>>,
     busy: Option<String>,
     pub status: String,
@@ -251,8 +255,16 @@ impl App {
             rename_tool: RenameTool::default(),
             dupes: DupesTool::default(),
             space: SpaceTool::default(),
-            index: None,
-            index_job: IndexJob::default(),
+            idx: {
+                let mut svc = IndexSvc::new(index_cfg(&s, persist));
+                if svc.cfg.enabled && !svc.cfg.lazy {
+                    svc.start(ctx, false);
+                }
+                svc
+            },
+            idx_draft: None,
+            idx_drives: Vec::new(),
+            idx_test: false,
             ops_rx: None,
             busy: None,
             status: String::new(),
@@ -304,7 +316,8 @@ impl App {
         if let Some(q) = self.args.search.clone() {
             let t = self.panes[0].tab_mut();
             t.search_text = q;
-            t.start_search(ctx, None);
+            let h = Some(self.idx.handle()).filter(|h| h.is_ready());
+            t.start_search(ctx, h);
         }
         match self.args.tool.as_deref() {
             Some("space") => {
@@ -1409,28 +1422,7 @@ impl App {
                 self.refresh_dirs(&r, ctx);
             }
         }
-        if let Some(rx) = &self.index_job.rx {
-            if let Ok(r) = rx.try_recv() {
-                self.index_job.rx = None;
-                self.busy = None;
-                match r {
-                    Ok(i) => {
-                        self.status = format!("索引完成：{} 項，{:.1} 秒，約 {}", i.len(), i.built_in.as_secs_f64(), format_size(i.memory_bytes() as u64));
-                        crate::log(&format!("index entries={} ms={:.0}", i.len(), i.built_in.as_secs_f64() * 1000.0));
-                        self.index = Some(Arc::new(i));
-                        for p in &mut self.panes {
-                            for t in &mut p.tabs {
-                                t.use_index = true;
-                            }
-                        }
-                    }
-                    Err(e) => self.status = format!("索引失敗：{}", e),
-                }
-            } else {
-                self.busy = Some(format!("建立索引中… {} 項", self.index_job.counter.load(Ordering::Relaxed)));
-                ctx.request_repaint_after(Duration::from_millis(200));
-            }
-        }
+        self.poll_index(ctx);
         self.startup(ctx);
         if let Some(t) = self.exit_at {
             if Instant::now() >= t && !self.panes[0].tab().loading {
@@ -1540,7 +1532,7 @@ impl App {
                 }
             }
         }
-        let index = self.index.clone();
+        let index = Some(self.idx.handle()).filter(|h| h.is_ready());
         let fs = self.focus_search.take();
         egui::CentralPanel::default().frame(egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(6, 4))).show(ctx, |ui| {
             self.layout_panes(ui, &index, fs, &mut actions);
@@ -1845,7 +1837,7 @@ impl App {
         });
     }
 
-    fn layout_panes(&mut self, ui: &mut egui::Ui, index: &Option<Arc<FileIndex>>, fs: Option<usize>, actions: &mut Vec<(usize, Action)>) {
+    fn layout_panes(&mut self, ui: &mut egui::Ui, index: &Option<IndexHandle>, fs: Option<usize>, actions: &mut Vec<(usize, Action)>) {
         let rect = ui.max_rect();
         if !self.s.dual {
             self.pane_rects = [rect, Rect::NOTHING];
@@ -1880,13 +1872,13 @@ impl App {
         }
     }
 
-    fn pane_ui(&mut self, ui: &mut egui::Ui, pi: usize, index: &Option<Arc<FileIndex>>, fs: Option<usize>, actions: &mut Vec<(usize, Action)>) {
+    fn pane_ui(&mut self, ui: &mut egui::Ui, pi: usize, index: &Option<IndexHandle>, fs: Option<usize>, actions: &mut Vec<(usize, Action)>) {
         let ctx = ui.ctx().clone();
         let full = ui.max_rect();
         let is_active = self.active == pi;
         let mut acts = vec![];
         let mut new_tab = false;
-        let has_index = index.as_ref().map(|i| self.panes[pi].tab().path.starts_with(&i.root)).unwrap_or(false);
+        let has_index = index.is_some();
         self.panes[pi].tabs_ui(ui, pi, &self.s, &mut new_tab, &mut acts);
         if new_tab {
             let p = self.panes[pi].tab().path.clone();
@@ -2032,32 +2024,18 @@ impl App {
                         ui.close_menu();
                     }
                     ui.separator();
-                    let running = self.index_job.rx.is_some();
-                    if ui.add_enabled(!running && in_dir, egui::Button::new(format!("{}  為目前資料夾建立搜尋索引", ph::LIGHTNING))).clicked() {
-                        if let Some(d) = self.current_dir_of(pi) {
-                            self.index_job.start(&d, ui.ctx());
-                        }
+                    let st = self.idx.status();
+                    let can = self.idx.cfg.enabled && !self.idx.running() || matches!(st.phase, Phase::Ready | Phase::Failed(_));
+                    if ui.add_enabled(self.idx.cfg.enabled && can, egui::Button::new(format!("{}  重建搜尋索引", ph::LIGHTNING))).clicked() {
+                        self.idx.rebuild(ui.ctx());
                         ui.close_menu();
                     }
-                    if ui.add_enabled(!running && in_dir, egui::Button::new(format!("{}  載入已存的索引", ph::DOWNLOAD_SIMPLE))).clicked() {
-                        if let Some(d) = self.current_dir_of(pi) {
-                            match FileIndex::load(&FileIndex::default_file(&d)) {
-                                Ok(i) => {
-                                    self.status = format!("已載入索引：{} 項", i.len());
-                                    self.index = Some(Arc::new(i));
-                                }
-                                Err(e) => self.status = format!("沒有可用的索引：{}", e),
-                            }
-                        }
+                    if ui.button(format!("{}  搜尋索引設定…", ph::GEAR)).clicked() {
+                        self.show_settings = true;
+                        self.settings_page = SettingsPage::Index;
                         ui.close_menu();
                     }
-                    if running && ui.button("取消建立索引").clicked() {
-                        self.index_job.cancel.store(true, Ordering::Relaxed);
-                        ui.close_menu();
-                    }
-                    if let Some(i) = &self.index {
-                        ui.weak(format!("目前索引：{}（{} 項）", i.root.display(), i.len()));
-                    }
+                    ui.weak(index_summary(&st, self.idx.cfg.enabled));
                 });
                 rec(|| "cmd.tools".into(), r.response.rect);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2107,6 +2085,12 @@ impl App {
                     ui.spinner();
                     ui.label(b);
                 }
+                if let Some(b) = self.idx.busy_text() {
+                    ui.separator();
+                    ui.spinner();
+                    let r = ui.label(b);
+                    rec(|| "status.index".into(), r.rect);
+                }
                 if !self.status.is_empty() {
                     ui.separator();
                     ui.label(&self.status);
@@ -2149,6 +2133,7 @@ impl App {
                             (SettingsPage::Layout, ph::SIDEBAR, "版面"),
                             (SettingsPage::Columns, ph::ROWS, "欄位"),
                             (SettingsPage::Behavior, ph::WRENCH, "行為"),
+                            (SettingsPage::Index, ph::LIGHTNING, "搜尋索引"),
                             (SettingsPage::Keys, ph::KEYBOARD, "快捷鍵"),
                             (SettingsPage::About, ph::INFO, "關於"),
                         ] {
@@ -2333,6 +2318,7 @@ impl App {
                 h(ui, "滑鼠側鍵");
                 ui.label("後側鍵＝上一頁、前側鍵＝下一頁，作用在游標所在的窗格（不在窗格上時用目前窗格）。可在「快捷鍵」頁改綁或停用。");
             }
+            SettingsPage::Index => self.index_settings_ui(ui, &h),
             SettingsPage::Keys => {
                 h(ui, "快捷鍵");
                 ui.weak("點按鈕後按下新的按鍵組合或滑鼠側鍵；Esc 取消。");
@@ -2596,6 +2582,138 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.maybe_save(true);
+        self.idx.stop();
+    }
+}
+
+fn index_cfg(s: &Settings, persist: bool) -> IndexCfg {
+    IndexCfg {
+        enabled: s.index_enabled && persist,
+        lazy: s.index_lazy,
+        roots: s.index_roots.iter().filter(|r| !r.trim().is_empty()).map(PathBuf::from).collect(),
+        excludes: s.index_excludes.clone(),
+        use_mft: s.index_mft,
+        file: fastfm_core::fsindex::Index::default_file(),
+    }
+}
+
+fn index_summary(st: &crate::idxsvc::Status, enabled: bool) -> String {
+    use crate::idxsvc::fmt_n;
+    if !enabled {
+        return "搜尋索引：已關閉".into();
+    }
+    match &st.phase {
+        Phase::Ready => format!("搜尋索引：{} 項・記憶體約 {}・檔案 {}", fmt_n(st.items as u64), format_size(st.mem as u64), format_size(st.file_size)),
+        Phase::Idle => "搜尋索引：尚未載入（第一次搜尋時載入）".into(),
+        Phase::Failed(e) => format!("搜尋索引失敗：{}", e),
+        Phase::Off => "搜尋索引：已關閉".into(),
+        _ => "搜尋索引：處理中…".into(),
+    }
+}
+
+impl App {
+    fn poll_index(&mut self, ctx: &egui::Context) {
+        // 「需要時才載入」：第一次搜尋時開始
+        if self.idx.cfg.enabled && self.idx.cfg.lazy && !self.idx.running() && !self.idx.is_ready() && self.panes.iter().any(|p| p.tabs.iter().any(|t| t.mode == Mode::Search)) {
+            self.idx.start(ctx, false);
+        }
+        let want = IndexCfg { file: self.idx.cfg.file.clone(), roots: self.idx.cfg.roots.clone(), excludes: self.idx.cfg.excludes.clone(), ..index_cfg(&self.s, self.persist || self.idx_test) };
+        if want != self.idx.cfg {
+            self.idx.apply_cfg(want, ctx);
+        }
+        if self.idx.busy_text().is_some() {
+            ctx.request_repaint_after(Duration::from_millis(300));
+        }
+    }
+
+    /// 測試用：對指定資料夾啟用索引（索引檔放在 file）。
+    #[cfg(test)]
+    pub fn enable_index_for_test(&mut self, roots: Vec<PathBuf>, file: PathBuf, ctx: &egui::Context) {
+        self.idx_test = true;
+        self.s.index_enabled = true;
+        self.s.index_lazy = false;
+        self.s.index_roots = roots.iter().map(|r| r.display().to_string()).collect();
+        let cfg = IndexCfg { enabled: true, lazy: false, roots, excludes: vec![], use_mft: false, file };
+        self.idx.apply_cfg(cfg, ctx);
+        if !self.idx.running() {
+            self.idx.start(ctx, false);
+        }
+    }
+
+    fn index_settings_ui(&mut self, ui: &mut egui::Ui, h: &dyn Fn(&mut egui::Ui, &str)) {
+        use crate::idxsvc::fmt_n;
+        h(ui, "全磁碟檔名索引");
+        let r = ui.checkbox(&mut self.s.index_enabled, "建立並使用搜尋索引（像 Everything 一樣即時搜尋檔名）");
+        rec(|| "settings.index_enabled".into(), r.rect);
+        let st = self.idx.status();
+        let line = match self.idx.busy_text() {
+            Some(b) => b,
+            None => index_summary(&st, self.idx.cfg.enabled),
+        };
+        let r = ui.label(line);
+        rec(|| "settings.index_status".into(), r.rect);
+        if matches!(st.phase, Phase::Ready) {
+            ui.weak(format!("來源：{}；監看：{}；上次耗時 {} ms", st.how, if st.watching.is_empty() { "—" } else { &st.watching }, fmt_n(st.last_ms)));
+        }
+        let r = ui.checkbox(&mut self.s.index_lazy, "需要時才載入（第一次搜尋時才讀入記憶體，平常更省記憶體）");
+        rec(|| "settings.index_lazy".into(), r.rect);
+        ui.horizontal(|ui| {
+            let r = ui.add_enabled(self.idx.cfg.enabled, egui::Button::new(format!("{}  立即重建", ph::ARROWS_CLOCKWISE)));
+            rec(|| "settings.index_rebuild".into(), r.rect);
+            if r.clicked() {
+                self.idx.rebuild(ui.ctx());
+            }
+            let r = ui.button(format!("{}  刪除索引檔", ph::TRASH));
+            rec(|| "settings.index_delete".into(), r.rect);
+            if r.clicked() {
+                self.idx.delete_file();
+                self.status = "已刪除索引檔".into();
+            }
+        });
+        ui.weak(format!("索引檔：{}", self.idx.cfg.file.display()));
+        h(ui, "範圍");
+        if self.idx_drives.is_empty() {
+            self.idx_drives = crate::idxsvc::fixed_drives();
+        }
+        let (roots, excl) = self.idx_draft.get_or_insert_with(|| (self.s.index_roots.clone(), self.s.index_excludes.join("\n")));
+        ui.label("要建立索引的磁碟（都不勾＝所有固定磁碟）：");
+        ui.horizontal_wrapped(|ui| {
+            for d in &self.idx_drives {
+                let k = d.display().to_string();
+                let mut on = roots.iter().any(|r| r.eq_ignore_ascii_case(&k));
+                let r = ui.checkbox(&mut on, &k);
+                rec(|| format!("settings.index_drive.{}", k), r.rect);
+                if r.changed() {
+                    if on {
+                        roots.push(k.clone());
+                    } else {
+                        roots.retain(|r| !r.eq_ignore_ascii_case(&k));
+                    }
+                }
+            }
+        });
+        ui.label("排除的資料夾（一行一個）：");
+        let r = ui.add(egui::TextEdit::multiline(excl).desired_rows(3).desired_width(f32::INFINITY).hint_text("例如 C:\\Windows\\WinSxS"));
+        rec(|| "settings.index_excludes".into(), r.rect);
+        let new_ex: Vec<String> = excl.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+        let dirty = *roots != self.s.index_roots || new_ex != self.s.index_excludes;
+        let r = ui.add_enabled(dirty, egui::Button::new("套用並重建索引"));
+        rec(|| "settings.index_apply".into(), r.rect);
+        if r.clicked() {
+            self.s.index_roots = roots.clone();
+            self.s.index_excludes = new_ex;
+            let cfg = IndexCfg { roots: self.s.index_roots.iter().map(PathBuf::from).collect(), excludes: self.s.index_excludes.clone(), ..self.idx.cfg.clone() };
+            self.idx.apply_cfg(cfg, ui.ctx());
+            self.idx_draft = None;
+        }
+        h(ui, "NTFS 主檔案表（進階）");
+        let elevated = crate::idxsvc::is_elevated();
+        let r = ui.checkbox(&mut self.s.index_mft, "以系統管理員執行時，用 NTFS 主檔案表（MFT）建立索引並用 USN Journal 更新");
+        rec(|| "settings.index_mft".into(), r.rect);
+        ui.weak("MFT 列舉通常幾秒內就能搜尋全部檔名（大小與日期隨後在背景補齊），USN Journal 不會漏掉變動。這需要系統管理員權限：FastFM 不會自動要求提權，請自行用「以系統管理員身分執行」開啟才會生效；一般權限時改用資料夾監看（ReadDirectoryChangesW）。");
+        ui.label(if elevated { "目前：已是系統管理員，這個選項會生效。" } else { "目前：一般權限（此選項暫不生效）。" });
+        h(ui, "說明");
+        ui.label("索引就緒後，在「本機」或任何資料夾搜尋都先用索引（只找該資料夾底下），邊打字邊出結果；索引還沒好時改用直接掃描。內容搜尋與大小、日期、類型篩選也會用索引列出候選檔案。");
     }
 }
 

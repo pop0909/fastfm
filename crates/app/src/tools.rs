@@ -1,12 +1,11 @@
 //! 工具視窗：批次改名、重複檔檢查、空間分析、索引。
 use eframe::egui::{self, Align2, Color32, FontId, Sense, Vec2};
 use fastfm_core::dupes::{find_duplicates, DupGroup, DupProgress};
-use fastfm_core::index::FileIndex;
 use fastfm_core::rename::{self, PlanItem, RenameRule, UndoLog};
 use fastfm_core::space::{analyze, SpaceProgress, SpaceTree};
 use fastfm_core::util::format_size;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -566,28 +565,3 @@ impl SpaceTool {
     }
 }
 
-// ───────────────────────── 索引 ─────────────────────────
-#[derive(Default)]
-pub struct IndexJob {
-    pub rx: Option<mpsc::Receiver<Result<FileIndex, String>>>,
-    pub counter: Arc<AtomicU64>,
-    pub cancel: Arc<AtomicBool>,
-}
-
-impl IndexJob {
-    pub fn start(&mut self, root: &Path, ctx: &egui::Context) {
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
-        self.counter = Arc::new(AtomicU64::new(0));
-        self.cancel = Arc::new(AtomicBool::new(false));
-        let (root, c, k, ctx2) = (root.to_path_buf(), self.counter.clone(), self.cancel.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let r = FileIndex::build(&root, &c, &k);
-            if let Ok(i) = &r {
-                let _ = i.save(&FileIndex::default_file(&root));
-            }
-            let _ = tx.send(r);
-            ctx2.request_repaint();
-        });
-    }
-}
