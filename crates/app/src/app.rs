@@ -228,6 +228,14 @@ enum WinReq {
     QuitAll,
 }
 
+/// 頂層面板的 Id：主視窗維持原本的名字，其他視窗加上視窗編號
+fn win_id(name: &str) -> egui::Id {
+    match crate::pane::wid() {
+        0 => egui::Id::new(name),
+        w => egui::Id::new(name).with(w),
+    }
+}
+
 fn pane_states(panes: &[Pane; 2]) -> Vec<PaneState> {
     panes
         .iter()
@@ -1798,7 +1806,7 @@ impl App {
         if self.s.show_nav {
             let cur = self.panes[self.active].tab().path.clone();
             let mut acts = vec![];
-            let r = egui::SidePanel::left("nav")
+            let r = egui::SidePanel::left(win_id("nav"))
                 .resizable(true)
                 .default_width(self.s.nav_width)
                 .width_range(140.0..=480.0)
@@ -1837,7 +1845,7 @@ impl App {
 
         // 6. 預覽
         if self.s.show_preview {
-            let r = egui::SidePanel::right("preview")
+            let r = egui::SidePanel::right(win_id("preview"))
                 .resizable(true)
                 .default_width(self.s.preview_width)
                 .width_range(200.0..=900.0)
@@ -1857,7 +1865,9 @@ impl App {
         let index = Some(self.idx.handle()).filter(|h| h.is_ready());
         let fs = self.focus_search.take();
         egui::CentralPanel::default().frame(egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(6, 4))).show(ctx, |ui| {
-            self.layout_panes(ui, &index, fs, &mut actions);
+            // 中央區的子元件 Id 也要分視窗（捲動位置、選單狀態存在共用的 data 裡）
+            let w = crate::pane::wid();
+            ui.push_id(("win", w), |ui| self.layout_panes(ui, &index, fs, &mut actions));
         });
 
         for (pi, a) in actions {
@@ -2125,7 +2135,7 @@ impl App {
     fn job_panel(&mut self, ctx: &egui::Context) {
         let Some(job) = &mut self.job else { return };
         let queued = self.jobs.len();
-        egui::TopBottomPanel::bottom("jobs").frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(10, 4))).show(ctx, |ui| {
+        egui::TopBottomPanel::bottom(win_id("jobs")).frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(10, 4))).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let c = &job.ctl;
                 let done = c.done_bytes.load(Ordering::Relaxed);
@@ -2193,7 +2203,7 @@ impl App {
         let lrect = Rect::from_min_max(rect.min, Pos2::new(x - gap / 2.0, rect.bottom()));
         let rrect = Rect::from_min_max(Pos2::new(x + gap / 2.0, rect.top()), rect.max);
         let srect = Rect::from_min_max(Pos2::new(x - gap / 2.0, rect.top()), Pos2::new(x + gap / 2.0, rect.bottom()));
-        let sresp = ui.interact(srect, egui::Id::new("splitter"), Sense::click_and_drag());
+        let sresp = ui.interact(srect, egui::Id::new(("splitter", crate::pane::wid())), Sense::click_and_drag());
         rec(|| "splitter".into(), srect);
         if sresp.dragged() {
             if let Some(pos) = sresp.interact_pointer_pos() {
@@ -2230,7 +2240,7 @@ impl App {
         ui.add_space(2.0);
         self.panes[pi].nav_ui(ui, pi, &self.s, has_index, index.clone(), &mut acts);
         if fs == Some(pi) {
-            ctx.memory_mut(|m| m.request_focus(egui::Id::new(("search", pi))));
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new(("search", pi, crate::pane::wid()))));
         }
         ui.add_space(4.0);
         // 內容卡片
@@ -2259,7 +2269,7 @@ impl App {
 
     fn command_bar(&mut self, ctx: &egui::Context, actions: &mut Vec<(usize, Action)>) {
         let pi = self.active;
-        egui::TopBottomPanel::top("cmdbar").frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(8, 6))).show(ctx, |ui| {
+        egui::TopBottomPanel::top(win_id("cmdbar")).frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(8, 6))).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.spacing_mut().button_padding = Vec2::new(8.0, 5.0);
@@ -2416,7 +2426,7 @@ impl App {
     }
 
     fn status_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("status").frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(10, 3))).show(ctx, |ui| {
+        egui::TopBottomPanel::bottom(win_id("status")).frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(10, 3))).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let pi = self.active;
                 {

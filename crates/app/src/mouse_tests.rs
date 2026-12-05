@@ -1933,3 +1933,36 @@ fn multiwindow_overlap_picks_most_recent_window() {
     assert_eq!(h.app.window_at(Pos2::new(1150.0, 300.0), 999), Some(b), "只有最右邊的視窗蓋到那裡");
     assert_eq!(h.app.window_at(Pos2::new(500.0, 10.0), 999), None, "標題列不算內容區");
 }
+
+#[test]
+fn multiwindow_menus_and_state_do_not_leak_between_windows() {
+    let d = data();
+    let r = tempfile::tempdir().unwrap();
+    let mut h = H::new(d.path(), r.path());
+    h.keym(CTRL, Key::N);
+    h.settle();
+    let vid = h.app.wins[0].vid;
+    // 主視窗打開「工具」選單
+    h.click("cmd.tools");
+    assert!(testhook::get("menu.tools.newwin").is_some());
+    // 換畫子視窗：選單不能跟著打開（egui 的 data 是共用的，Id 要分視窗）
+    h.app.view_child = Some(vid);
+    testhook::clear();
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(testhook::get("cmd.tools").is_some(), "子視窗有畫出來");
+    assert!(testhook::get("menu.tools.newwin").is_none(), "子視窗不該出現主視窗的選單");
+    // 子視窗的對話框只在子視窗：在子視窗按 Delete 後切回主視窗，主視窗不畫對話框
+    h.click("p0.item.file00.txt");
+    h.key(Key::Delete);
+    assert!(h.app.confirm.is_some());
+    assert_eq!(h.app.dlg_win, vid);
+    h.app.view_child = None;
+    testhook::clear();
+    h.frame(vec![]);
+    assert!(testhook::get("confirm.yes").is_none(), "確認框跟著子視窗");
+    h.app.view_child = Some(vid);
+    h.frame(vec![]);
+    assert!(testhook::get("confirm.yes").is_some(), "子視窗畫確認框");
+    h.app.confirm = None;
+}

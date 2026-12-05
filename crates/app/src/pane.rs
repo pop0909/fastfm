@@ -56,6 +56,11 @@ pub struct TabDrag {
 /// 正在繪製的視窗（0＝主視窗）；分頁拖曳時記下來源視窗
 pub static CUR_WIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// 目前視窗（egui 的 data/記憶體是所有視窗共用的：明確的 Id 要加上視窗編號）
+pub fn wid() -> u64 {
+    CUR_WIN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// 搜尋篩選的輸入欄位（文字形式，套用時才解析）
 #[derive(Default, Clone)]
 pub struct FilterUi {
@@ -2172,7 +2177,7 @@ impl Pane {
             let (ar, _) = ui.allocate_exact_size(Vec2::new(addr_w, 30.0), Sense::hover());
             breadcrumb(ui, ar, pid, t, actions);
             ui.add_space(4.0);
-            let sid = egui::Id::new(("search", pid));
+            let sid = egui::Id::new(("search", pid, wid()));
             let hint = format!("{} 搜尋 {}", ph::MAGNIFYING_GLASS, if t.mode == Mode::Search { t.search_root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() } else { t.title() });
             let resp = ui.add_sized([search_w - (if has_index { 90.0 } else { 60.0 }), 30.0], egui::TextEdit::singleline(&mut t.search_text).id(sid).hint_text(hint).margin(Vec2::new(8.0, 6.0)));
             rec(|| format!("p{}.search", pid), resp.rect);
@@ -2205,7 +2210,7 @@ impl Pane {
             let fb = ui.add(egui::Button::new(egui::RichText::new(if factive { egui_phosphor::fill::FUNNEL } else { ph::FUNNEL }).size(15.0)).selected(factive).min_size(Vec2::new(28.0, 30.0)));
             rec(|| format!("p{}.filter", pid), fb.rect);
             let fb = fb.on_hover_text("搜尋篩選：大小、日期、類型、只要資料夾、搜尋檔案內容");
-            let pop_id = egui::Id::new(("filterpop", pid));
+            let pop_id = egui::Id::new(("filterpop", pid, wid()));
             if fb.clicked() {
                 ui.memory_mut(|m| m.toggle_popup(pop_id));
             }
@@ -2322,7 +2327,7 @@ fn breadcrumb(ui: &mut Ui, ar: Rect, pid: usize, t: &mut Tab, actions: &mut Vec<
     let vis = ui.visuals().clone();
     rec(|| format!("p{}.addr", pid), ar);
     if t.editing_addr {
-        let id = egui::Id::new(("addr", pid));
+        let id = egui::Id::new(("addr", pid, wid()));
         // 自動完成：方向鍵選、Tab 補全、Enter 前往（在文字框處理按鍵之前攔截）
         let focused = ctx.memory(|m| m.has_focus(id));
         if focused && !t.addr_sugg.is_empty() {
@@ -2357,7 +2362,7 @@ fn breadcrumb(ui: &mut Ui, ar: Rect, pid: usize, t: &mut Tab, actions: &mut Vec<
         }
         if !t.addr_sugg.is_empty() {
             let mut clicked = None;
-            let area = egui::Area::new(egui::Id::new(("addr_sugg", pid)))
+            let area = egui::Area::new(egui::Id::new(("addr_sugg", pid, wid())))
                 .order(egui::Order::Foreground)
                 .fixed_pos(ar.left_bottom() + Vec2::new(0.0, 2.0))
                 .show(&ctx, |ui| {
