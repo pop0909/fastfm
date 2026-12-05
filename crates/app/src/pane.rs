@@ -1100,7 +1100,7 @@ fn icon_item(ui: &mut Ui, thumbs: &mut Option<&mut Thumbs>, key: Option<winshell
 
 /// 「開啟檔案的方式 ▸」子選單內容（建議的程式在背景列舉並快取）
 fn open_with_submenu(ui: &mut Ui, path: &Path, thumbs: &mut Option<&mut Thumbs>, actions: &mut Vec<Action>) {
-    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+    crate::theme::menu_ui(ui);
     let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
     if !ext.is_empty() {
         match crate::shellx::open_with_list(&ext, ui.ctx()) {
@@ -1133,7 +1133,7 @@ fn open_with_submenu(ui: &mut Ui, path: &Path, thumbs: &mut Option<&mut Thumbs>,
 
 /// 「傳送到 ▸」子選單內容（%APPDATA%\Microsoft\Windows\SendTo）
 fn send_to_submenu(ui: &mut Ui, thumbs: &mut Option<&mut Thumbs>, actions: &mut Vec<Action>) {
-    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+    crate::theme::menu_ui(ui);
     match crate::shellx::sendto_list(ui.ctx()) {
         None => {
             ui.label(egui::RichText::new(if crate::shellx::sendto_dir().is_some() { "載入中…" } else { "（沒有項目）" }).weak());
@@ -1157,6 +1157,7 @@ fn send_to_submenu(ui: &mut Ui, thumbs: &mut Option<&mut Thumbs>, actions: &mut 
 /// 項目右鍵選單（也給導覽窗格／預覽使用）。排列比照 Win11 檔案總管：
 /// 上方圖示列（剪下／複製／重新命名／分享／刪除），常用項目，最後「顯示更多選項」開系統完整選單。
 pub fn item_menu(ui: &mut Ui, info: &ItemInfo, s: &Settings, mut thumbs: Option<&mut Thumbs>, actions: &mut Vec<Action>) {
+    crate::theme::menu_ui(ui);
     use crate::settings::Cmd;
     let item = |ui: &mut Ui, icon: &str, text: &str, sc: Option<Cmd>, a: Action, actions: &mut Vec<Action>| {
         let mut b = egui::Button::new(format!("{}  {}", icon, text));
@@ -1242,6 +1243,7 @@ pub fn item_menu(ui: &mut Ui, info: &ItemInfo, s: &Settings, mut thumbs: Option<
 
 /// 資源回收筒項目的右鍵選單
 pub fn bin_item_menu(ui: &mut Ui, n: usize, actions: &mut Vec<Action>) {
+    crate::theme::menu_ui(ui);
     let r = ui.button(format!("{}  還原{}", ph::ARROW_COUNTER_CLOCKWISE, if n > 1 { format!("（{} 項）", n) } else { String::new() }));
     rec(|| "menu.還原".into(), r.rect);
     if r.clicked() {
@@ -1398,6 +1400,7 @@ impl Tab {
                     header_menu = true;
                 }
                 r.context_menu(|ui| {
+                    crate::theme::menu_ui(ui);
                     ui.label(egui::RichText::new("顯示欄位").weak());
                     ui.checkbox(&mut s.columns.modified, "修改日期");
                     ui.checkbox(&mut s.columns.kind, "類型");
@@ -2016,7 +2019,9 @@ impl Tab {
             let mut dirty = false;
             let mut do_reload = false;
             bg.context_menu(|ui| {
+                crate::theme::menu_ui(ui);
                 ui.menu_button(format!("{}  檢視", ph::SQUARES_FOUR), |ui| {
+                    crate::theme::menu_ui(ui);
                     for m in [ViewMode::Details, ViewMode::List, ViewMode::Grid] {
                         if ui.radio_value(vm, m, m.label()).clicked() {
                             ui.close_menu();
@@ -2024,6 +2029,7 @@ impl Tab {
                     }
                 });
                 ui.menu_button(format!("{}  排序方式", ph::SORT_ASCENDING), |ui| {
+                    crate::theme::menu_ui(ui);
                     for (k, l) in [(SortKey::Name, "名稱"), (SortKey::Modified, "修改日期"), (SortKey::Kind, "類型"), (SortKey::Size, "大小")] {
                         if ui.radio_value(sort, k, l).clicked() {
                             dirty = true;
@@ -2042,6 +2048,7 @@ impl Tab {
                 });
                 if can_group {
                     let mb = ui.menu_button(format!("{}  分組依據", ph::LIST_DASHES), |ui| {
+                        crate::theme::menu_ui(ui);
                         for g in GroupBy::ALL {
                             let rb = ui.radio_value(gb, g, g.label());
                             rec(|| format!("menu.group.{}", g.label()), rb.rect);
@@ -2095,7 +2102,7 @@ impl Tab {
                     ui.separator();
                     // 新增 ▸：資料夾、捷徑，再來是系統登錄的檔案類型（背景載入並快取）
                     let mb = ui.menu_button(format!("{}  新增", ph::PLUS_CIRCLE), |ui| {
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                        crate::theme::menu_ui(ui);
                         match crate::shellx::new_items() {
                             None => {
                                 ui.label(egui::RichText::new("載入中…").weak());
@@ -2275,6 +2282,7 @@ impl Pane {
                 }
                 let resp = if !dragging_tab { resp.on_hover_text(self.tabs[i].path.display().to_string()) } else { resp };
                 resp.context_menu(|ui| {
+                    crate::theme::menu_ui(ui);
                     let r = ui.button(format!("{}  移到新視窗", ph::APP_WINDOW));
                     rec(|| format!("tabmenu.{}.newwin", pid), r.rect);
                     if r.clicked() {

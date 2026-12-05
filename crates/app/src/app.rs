@@ -2658,12 +2658,12 @@ impl App {
                 let font = self.s.font_size;
                 let new_label = if self.s.show_button_text { format!("{}  新增  {}", ph::PLUS_CIRCLE, ph::CARET_DOWN) } else { format!("{} {}", ph::PLUS_CIRCLE, ph::CARET_DOWN) };
                 let r = ui.menu_button(egui::RichText::new(new_label).size(font), |ui| {
+                    crate::theme::menu_ui(ui);
                     if ui.add_enabled(in_dir, egui::Button::new(format!("{}  資料夾", ph::FOLDER_SIMPLE_PLUS)).shortcut_text(self.s.shortcut_text(Cmd::NewFolder))).clicked() {
                         actions.push((pi, Action::NewFolder));
                         ui.close_menu();
                     }
                     // 跟空白處右鍵「新增 ▸」同一份清單（背景載入的快取）
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     let items = crate::shellx::new_items();
                     for it in items.iter().flat_map(|v| v.iter()).filter(|i| i.kind != fastfm_core::shellnew::NewKind::Folder) {
                         let tex = self.thumbs.icon(ui.ctx(), crate::winshell::IconKey::Ext(it.ext.trim_start_matches('.').to_string()), crate::winshell::ICON_SMALL).map(|t| t.id());
@@ -2719,6 +2719,7 @@ impl App {
                 ui.separator();
                 let sort_label = if self.s.show_button_text { format!("{}  排序  {}", ph::SORT_ASCENDING, ph::CARET_DOWN) } else { format!("{} {}", ph::SORT_ASCENDING, ph::CARET_DOWN) };
                 let r = ui.menu_button(egui::RichText::new(sort_label).size(font), |ui| {
+                    crate::theme::menu_ui(ui);
                     let t = self.panes[pi].tab_mut();
                     let mut ch = false;
                     for (k, l) in [(SortKey::Name, "名稱"), (SortKey::Modified, "修改日期"), (SortKey::Kind, "類型"), (SortKey::Size, "大小")] {
@@ -2741,6 +2742,7 @@ impl App {
                 };
                 let view_label = if self.s.show_button_text { format!("{}  檢視  {}", view_icon, ph::CARET_DOWN) } else { format!("{} {}", view_icon, ph::CARET_DOWN) };
                 let r = ui.menu_button(egui::RichText::new(view_label).size(font), |ui| {
+                    crate::theme::menu_ui(ui);
                     for (m, icon, c) in [(ViewMode::Details, ph::ROWS, Cmd::ViewDetails), (ViewMode::List, ph::LIST, Cmd::ViewList), (ViewMode::Grid, ph::SQUARES_FOUR, Cmd::ViewGrid)] {
                         let sel = self.panes[pi].tab().view_mode == m;
                         if ui.add(egui::Button::new(format!("{}  {}", icon, m.label())).selected(sel).shortcut_text(self.s.shortcut_text(c))).clicked() {
@@ -2760,6 +2762,7 @@ impl App {
                 rec(|| "cmd.view".into(), r.response.rect);
                 let tools_label = if self.s.show_button_text { format!("{}  工具  {}", ph::WRENCH, ph::CARET_DOWN) } else { format!("{} {}", ph::WRENCH, ph::CARET_DOWN) };
                 let r = ui.menu_button(egui::RichText::new(tools_label).size(font), |ui| {
+                    crate::theme::menu_ui(ui);
                     if ui.button(format!("{}  批次改名…", ph::PENCIL_SIMPLE)).clicked() {
                         actions.push((pi, Action::BatchRename));
                         ui.close_menu();

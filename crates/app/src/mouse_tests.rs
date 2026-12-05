@@ -2150,3 +2150,56 @@ fn file_menu_icon_row_order_and_submenus() {
     assert!(testhook::get("menu.在終端機中開啟").is_some(), "資料夾要有在終端機中開啟");
     assert!(testhook::get("menu.開啟檔案的方式").is_none());
 }
+
+/// 使用者回報：真 Windows 上空白處右鍵選單很窄、字被擠成兩行（先開過窄選單後，egui 共用的選單區塊沿用窄寬度）
+fn assert_bg_menu_single_line(h: &mut H, at: Pos2) {
+    testhook::clear();
+    h.click_at(at, PointerButton::Secondary);
+    let one = h.rect("menu.bg.貼上").height();
+    for n in ["貼上捷徑", "全選", "複製此資料夾路徑", "在終端機中開啟", "在檔案總管中開啟", "內容", "顯示更多選項"] {
+        let r = h.rect(&format!("menu.bg.{}", n));
+        assert!(r.height() <= one + 1.0, "「{}」被換行：高 {} vs 單行 {}", n, r.height(), one);
+        assert!(r.width() >= crate::theme::MENU_MIN_W - 20.0, "「{}」太窄：{}", n, r.width());
+        assert!(r.right() <= 1400.0 + 0.5, "選單超出畫面右緣：{:?}", r);
+    }
+    h.key(Key::Escape);
+}
+
+#[test]
+fn context_menus_never_squeezed_after_narrow_menu_dpi_and_right_edge() {
+    for ppp in [1.0f32, 1.25, 1.5] {
+        let d = data();
+        let mut h = H::new(d.path(), d.path());
+        h.ctx.set_pixels_per_point(ppp);
+        h.settle();
+        h.wait_until(|_| crate::shellx::new_items().is_some());
+        // 先開一個很窄的選單（分頁選單、欄位選單）
+        h.rclick("p0.tab.0");
+        h.key(Key::Escape);
+        h.rclick("p0.hdr.名稱");
+        h.key(Key::Escape);
+        let bg = h.rect("p0.bg");
+        assert_bg_menu_single_line(&mut h, Pos2::new(bg.center().x, bg.bottom() - 10.0));
+        // 靠右緣：往左開，不被壓窄
+        assert_bg_menu_single_line(&mut h, Pos2::new(bg.right() - 4.0, bg.bottom() - 10.0));
+        // 子選單：新增 ▸ 每項單行
+        testhook::clear();
+        h.click_at(Pos2::new(bg.right() - 4.0, bg.center().y), PointerButton::Secondary);
+        h.click("menu.bg.新增");
+        let f = h.rect("menu.bg.新增.資料夾").height();
+        for n in ["捷徑", "文字文件", "壓縮的 (zipped) 資料夾"] {
+            let r = h.rect(&format!("menu.bg.新增.{}", n));
+            assert!(r.height() <= f + 1.0 && r.right() <= 1400.5, "新增 ▸ {} {:?} (ppp {})", n, r, ppp);
+        }
+        h.key(Key::Escape);
+        // 檔案選單
+        testhook::clear();
+        h.frame(vec![]);
+        h.rclick("p0.item.file01.txt");
+        let o = h.rect("menu.開啟").height();
+        for n in ["開啟檔案的方式", "複製為路徑", "在檔案總管中顯示", "顯示更多選項"] {
+            assert!(h.rect(&format!("menu.{}", n)).height() <= o + 1.0, "檔案選單「{}」被換行 (ppp {})", n, ppp);
+        }
+        h.key(Key::Escape);
+    }
+}

@@ -95,6 +95,7 @@ pub fn nav_ui(ui: &mut Ui, items: &NavItems, s: &Settings, current: &Path, reqs:
             let pinned = s.pinned.contains(&path);
             let resp = resp.on_hover_text(path.display().to_string());
             resp.context_menu(|ui| {
+                crate::theme::menu_ui(ui);
                 if ui.button(format!("{}  開啟", ph::FOLDER_OPEN)).clicked() {
                     reqs.push(NavReq::Go(path.clone()));
                     ui.close_menu();

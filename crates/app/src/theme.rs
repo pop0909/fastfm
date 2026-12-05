@@ -122,3 +122,15 @@ pub fn icon_font(size: f32, is_dir: bool) -> FontId {
         FontId::proportional(size)
     }
 }
+
+/// 右鍵選單與下拉選單的最小寬度（點數，跟 DPI 無關）
+pub const MENU_MIN_W: f32 = 190.0;
+
+/// 每個選單（含子選單）一開頭呼叫：文字不換行、至少 MENU_MIN_W 寬。
+/// egui 的右鍵選單共用同一個浮動區塊並沿用上一次的寬度；文字可以換行時，
+/// 只要先開過一個窄選單，之後的選單就會被壓窄、文字擠成兩行，而且不會再變寬。
+/// 不換行之後寬度由最長的「圖示＋文字＋快捷鍵」決定；靠近螢幕右緣時 egui 會整個往左移，不會壓窄。
+pub fn menu_ui(ui: &mut egui::Ui) {
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+    ui.set_min_width(MENU_MIN_W);
+}
