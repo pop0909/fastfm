@@ -1,20 +1,29 @@
-use crate::pane::{Action, Mode, Pane, Tab};
+use crate::nav::{nav_ui, NavItems, NavReq};
+use crate::pane::{Action, DragPayload, ListCtx, Mode, Pane, Tab};
 use crate::platform;
 use crate::preview::Preview;
+use crate::settings::{format_shortcut, Cmd, PaneState, Settings, TabState, ThemeMode, ViewMode};
+use crate::testhook::rec;
+use crate::theme;
+use crate::thumbs::Thumbs;
 use crate::tools::{DupesTool, IndexJob, RenameTool, SpaceTool, ToolReq};
 use crate::Args;
-use eframe::egui::{self, Color32, Key, Modifiers};
+use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, Vec2};
+use egui_phosphor::regular as ph;
 use fastfm_core::fsops;
 use fastfm_core::index::FileIndex;
+use fastfm_core::listing::SortKey;
 use fastfm_core::util::format_size;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 enum Confirm {
-    Trash { paths: Vec<PathBuf>, from_dupes: bool },
+    Trash { paths: Vec<PathBuf> },
     Rename,
+    Reset,
 }
 
 struct OpDone {
@@ -24,22 +33,25 @@ struct OpDone {
     select: Option<String>,
 }
 
-struct SingleRename {
-    path: PathBuf,
-    text: String,
-    first: bool,
+#[derive(Clone, Copy, PartialEq)]
+enum SettingsPage {
+    Look,
+    Layout,
+    Columns,
+    Behavior,
+    Keys,
+    About,
 }
 
 pub struct App {
-    panes: [Pane; 2],
-    active: usize,
-    dual: bool,
-    show_preview: bool,
-    show_hidden: bool,
+    pub s: Settings,
+    pub panes: [Pane; 2],
+    pub active: usize,
+    nav_items: NavItems,
     preview: Preview,
+    thumbs: Thumbs,
     clip: Option<(Vec<PathBuf>, bool)>,
     confirm: Option<Confirm>,
-    single_rename: Option<SingleRename>,
     rename_tool: RenameTool,
     dupes: DupesTool,
     space: SpaceTool,
@@ -47,43 +59,98 @@ pub struct App {
     index_job: IndexJob,
     ops_rx: Option<mpsc::Receiver<OpDone>>,
     busy: Option<String>,
-    status: String,
-    focus_search: Option<usize>,
-    focus_addr: Option<usize>,
-    show_help: bool,
+    pub status: String,
+    pub show_settings: bool,
+    settings_page: SettingsPage,
+    capture: Option<Cmd>,
     args: Args,
-    frame_no: u64,
     startup_pending: bool,
     mem_text: String,
     mem_at: Instant,
     exit_at: Option<Instant>,
-    split: f32,
     ctrl_v_was_down: bool,
     tab_switch: bool,
+    focus_search: Option<usize>,
+    watcher: Option<notify::RecommendedWatcher>,
+    watch_rx: Option<mpsc::Receiver<PathBuf>>,
+    watched: Vec<PathBuf>,
+    watch_pending: HashMap<PathBuf, Instant>,
+    saved: Option<Settings>,
+    save_check: Instant,
+    persist: bool,
+    applied: Option<(ThemeMode, [u8; 3], f32, f32)>,
+    dark: Option<bool>,
+    tz: i64,
+    pane_rects: [Rect; 2],
+    dragging_out: bool,
+    pub log_actions: Vec<String>,
 }
 
 fn home() -> PathBuf {
     std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 
+fn usable(p: &std::path::Path) -> bool {
+    platform::is_root_view(p) && cfg!(windows) || p.is_dir()
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, args: Args) -> App {
-        let ctx = &cc.egui_ctx;
-        let left = args.left.clone().unwrap_or_else(home);
-        let right = args.right.clone().unwrap_or_else(|| if cfg!(windows) { PathBuf::new() } else { home() });
-        let mut lt = Tab::new(left, ctx, false);
-        lt.pending_select = args.select.clone();
-        let rt = Tab::new(right, ctx, false);
+        #[cfg(windows)]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = cc.window_handle() {
+                if let RawWindowHandle::Win32(w) = h.as_raw() {
+                    platform::HWND_VAL.store(w.hwnd.get(), Ordering::Relaxed);
+                }
+            }
+        }
+        App::with_ctx(&cc.egui_ctx, args, Settings::load(), true)
+    }
+
+    pub fn with_ctx(ctx: &egui::Context, args: Args, s: Settings, persist: bool) -> App {
+        crate::fonts::install(ctx);
+        let mut s = s;
+        if args.single {
+            s.dual = false;
+        }
+        let mk_pane = |idx: usize, over: Option<PathBuf>, s: &Settings| -> Pane {
+            let mut tabs = vec![];
+            let mut active = 0;
+            if let Some(ps) = s.panes.get(idx) {
+                for ts in &ps.tabs {
+                    if usable(&ts.path) {
+                        tabs.push(Tab::new(ts.path.clone(), ctx, s.show_hidden, ts.view));
+                    }
+                }
+                active = ps.active.min(tabs.len().saturating_sub(1));
+            }
+            if let Some(p) = over {
+                if tabs.is_empty() {
+                    tabs.push(Tab::new(p, ctx, s.show_hidden, s.default_view));
+                } else {
+                    tabs[active].navigate(p, ctx);
+                    tabs[active].back.clear();
+                }
+            }
+            if tabs.is_empty() {
+                let p = if idx == 1 && cfg!(windows) { PathBuf::new() } else { home() };
+                tabs.push(Tab::new(p, ctx, s.show_hidden, s.default_view));
+            }
+            Pane { tabs, active }
+        };
+        let mut left = mk_pane(0, args.left.clone(), &s);
+        let right = mk_pane(1, args.right.clone(), &s);
+        left.tab_mut().pending_select = args.select.clone();
+        let active = if s.dual { s.active_pane.min(1) } else { 0 };
         App {
-            panes: [Pane { tabs: vec![lt], active: 0 }, Pane { tabs: vec![rt], active: 0 }],
-            active: 0,
-            dual: !args.single,
-            show_preview: true,
-            show_hidden: false,
+            panes: [left, right],
+            active,
+            nav_items: NavItems::load(),
             preview: Preview::default(),
+            thumbs: Thumbs::default(),
             clip: None,
             confirm: None,
-            single_rename: None,
             rename_tool: RenameTool::default(),
             dupes: DupesTool::default(),
             space: SpaceTool::default(),
@@ -92,34 +159,47 @@ impl App {
             ops_rx: None,
             busy: None,
             status: String::new(),
-            focus_search: None,
-            focus_addr: None,
-            show_help: false,
+            show_settings: false,
+            settings_page: SettingsPage::Look,
+            capture: None,
             startup_pending: args.search.is_some() || args.tool.is_some() || args.exit_after_list,
             args,
-            frame_no: 0,
             mem_text: String::new(),
             mem_at: Instant::now() - Duration::from_secs(10),
             exit_at: None,
-            split: 0.5,
             ctrl_v_was_down: false,
             tab_switch: false,
+            focus_search: None,
+            watcher: None,
+            watch_rx: None,
+            watched: vec![],
+            watch_pending: HashMap::new(),
+            saved: if persist { Some(s.clone()) } else { None },
+            save_check: Instant::now(),
+            persist,
+            applied: None,
+            dark: None,
+            tz: crate::pane::local_offset_secs(),
+            pane_rects: [Rect::NOTHING; 2],
+            dragging_out: false,
+            log_actions: vec![],
+            s,
         }
     }
 
     fn tab(&mut self) -> &mut Tab {
         let a = self.active;
-        self.panes[a].tab()
+        self.panes[a].tab_mut()
     }
 
     fn startup(&mut self, ctx: &egui::Context) {
-        if !self.startup_pending || self.panes[0].tab_ref().loading {
+        if !self.startup_pending || self.panes[0].tab().loading {
             return;
         }
         self.startup_pending = false;
-        let left = self.panes[0].tab_ref().path.clone();
+        let left = self.panes[0].tab().path.clone();
         if let Some(q) = self.args.search.clone() {
-            let t = self.panes[0].tab();
+            let t = self.panes[0].tab_mut();
             t.search_text = q;
             t.start_search(ctx, None);
         }
@@ -139,7 +219,7 @@ impl App {
                 }
             }
             Some("rename") => {
-                let t = self.panes[0].tab_ref();
+                let t = self.panes[0].tab();
                 let paths: Vec<PathBuf> = t.view.iter().map(|&i| t.entries[i as usize].path.to_path_buf()).filter(|p| p.is_file()).take(200).collect();
                 self.rename_tool.open_with(paths);
                 if self.args.autorun {
@@ -149,6 +229,7 @@ impl App {
                     self.rename_tool.rule.pad = 3;
                 }
             }
+            Some("settings") => self.show_settings = true,
             _ => {}
         }
         if self.args.exit_after_list && self.args.search.is_none() {
@@ -168,8 +249,8 @@ impl App {
         });
     }
 
-    fn current_dir(&self) -> Option<PathBuf> {
-        let t = self.panes[self.active].tab_ref();
+    fn current_dir_of(&self, pi: usize) -> Option<PathBuf> {
+        let t = self.panes[pi].tab();
         if t.mode == Mode::Dir && !platform::is_root_view(&t.path) {
             Some(t.path.clone())
         } else {
@@ -177,22 +258,10 @@ impl App {
         }
     }
 
-    fn paste(&mut self, ctx: &egui::Context) {
-        // 先看系統剪貼簿（可貼上從檔案總管複製的檔案），沒有再用內部剪貼簿
-        let sys = platform::get_clipboard_files();
-        let Some((srcs, cut)) = sys.or_else(|| self.clip.clone()) else {
-            self.status = "剪貼簿是空的".into();
-            return;
-        };
-        crate::log(&format!("paste {} items cut={}", srcs.len(), cut));
-        let Some(dest) = self.current_dir() else {
-            self.status = "請先進入要貼上的資料夾".into();
-            return;
-        };
-        if cut {
-            self.clip = None;
-        }
+    fn transfer(&mut self, srcs: Vec<PathBuf>, dest: PathBuf, cut: bool, ctx: &egui::Context) {
         let n = srcs.len();
+        crate::log(&format!("transfer {} items cut={} dest={}", n, cut, dest.display()));
+        self.log_actions.push(format!("transfer {} {} {}", n, if cut { "move" } else { "copy" }, dest.display()));
         self.start_op(format!("{} {} 個項目…", if cut { "移動" } else { "複製" }, n), ctx, move || {
             let mut errs = vec![];
             let mut refresh = vec![dest.clone()];
@@ -215,7 +284,7 @@ impl App {
             }
             OpDone {
                 msg: if errs.is_empty() {
-                    format!("已貼上（{}）{} 個項目到 {}", if cut { "移動" } else { "複製" }, n, dest.display())
+                    format!("已{} {} 個項目到 {}", if cut { "移動" } else { "複製" }, n, dest.display())
                 } else {
                     format!("完成，但有 {} 個失敗：{}", errs.len(), errs[0])
                 },
@@ -226,9 +295,26 @@ impl App {
         });
     }
 
-    fn do_trash(&mut self, paths: Vec<PathBuf>, from_dupes: bool, ctx: &egui::Context) {
+    fn paste(&mut self, pi: usize, ctx: &egui::Context) {
+        // 先看系統剪貼簿（可貼上從檔案總管複製的檔案），沒有再用內部剪貼簿
+        let sys = platform::get_clipboard_files();
+        let Some((srcs, cut)) = sys.or_else(|| self.clip.clone()) else {
+            self.status = "剪貼簿是空的".into();
+            return;
+        };
+        let Some(dest) = self.current_dir_of(pi) else {
+            self.status = "請先進入要貼上的資料夾".into();
+            return;
+        };
+        if cut {
+            self.clip = None;
+        }
+        self.transfer(srcs, dest, cut, ctx);
+    }
+
+    fn do_trash(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
         let n = paths.len();
-        let _ = from_dupes;
+        self.log_actions.push(format!("trash {}", n));
         self.start_op(format!("移到資源回收筒 {} 個項目…", n), ctx, move || {
             let mut refresh: Vec<PathBuf> = paths.iter().filter_map(|p| p.parent().map(|x| x.to_path_buf())).collect();
             refresh.sort();
@@ -240,17 +326,62 @@ impl App {
         });
     }
 
+    fn targets(&self, pi: usize) -> Vec<PathBuf> {
+        let sel = self.panes[pi].tab().selected_paths();
+        if sel.is_empty() {
+            self.current_dir_of(pi).map(|d| vec![d]).unwrap_or_default()
+        } else {
+            sel
+        }
+    }
+
+    fn refresh_dirs(&mut self, dirs: &[PathBuf], ctx: &egui::Context) {
+        for p in &mut self.panes {
+            for t in &mut p.tabs {
+                if t.mode == Mode::Dir && dirs.iter().any(|d| d == &t.path) {
+                    t.reload(ctx);
+                }
+            }
+        }
+    }
+
     fn handle_action(&mut self, pi: usize, a: Action, ctx: &egui::Context) {
         match a {
             Action::Activate => self.active = pi,
             Action::OpenFile(p) => {
-                if let Err(e) = platform::open_default(&p) {
+                if p.is_dir() {
+                    self.panes[pi].tab_mut().navigate(p, ctx);
+                } else if cfg!(test) {
+                    self.log_actions.push(format!("open {}", p.display()));
+                } else if let Err(e) = platform::open_default(&p) {
                     self.status = e;
+                } else {
+                    self.log_actions.push(format!("open {}", p.display()));
                 }
+            }
+            Action::OpenWith(p) => {
+                if let Err(e) = platform::open_with(&p) {
+                    self.status = format!("無法顯示「開啟檔案」對話框：{}", e);
+                }
+            }
+            Action::OpenInNewTab(p) => {
+                let (sh, v) = (self.s.show_hidden, self.s.default_view);
+                let pane = &mut self.panes[pi];
+                pane.tabs.push(Tab::new(p, ctx, sh, v));
+                pane.active = pane.tabs.len() - 1;
+                self.active = pi;
+            }
+            Action::OpenInOtherPane(p) => {
+                if !self.s.dual {
+                    self.s.dual = true;
+                }
+                let other = 1 - pi;
+                self.panes[other].tab_mut().navigate(p, ctx);
+                self.active = other;
             }
             Action::Copy | Action::Cut => {
                 let cut = matches!(a, Action::Cut);
-                let sel = self.panes[pi].tab_ref().selected_paths();
+                let sel = self.panes[pi].tab().selected_paths();
                 if !sel.is_empty() {
                     // 放到系統剪貼簿（CF_HDROP），可直接貼到檔案總管；失敗時退回文字
                     if !platform::set_clipboard_files(&sel, cut) {
@@ -261,339 +392,385 @@ impl App {
                     self.clip = Some((sel, cut));
                 }
             }
-            Action::Paste => self.paste(ctx),
+            Action::Paste => self.paste(pi, ctx),
             Action::Trash => {
-                let sel = self.panes[pi].tab_ref().selected_paths();
+                let sel = self.panes[pi].tab().selected_paths();
                 if !sel.is_empty() {
-                    self.confirm = Some(Confirm::Trash { paths: sel, from_dupes: false });
+                    self.confirm = Some(Confirm::Trash { paths: sel });
                 }
             }
-            Action::Rename => self.begin_rename(),
+            Action::Rename => {
+                let t = self.panes[pi].tab_mut();
+                if t.selected.len() > 1 {
+                    let sel = t.selected_paths();
+                    self.rename_tool.open_with(sel);
+                } else {
+                    t.start_rename();
+                }
+            }
+            Action::RenameCommit(p, new) => match fsops::rename_one(&p, &new) {
+                Ok(np) => {
+                    let dir = np.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                    for pane in &mut self.panes {
+                        let t = pane.tab_mut();
+                        if t.path == dir {
+                            t.pending_select = Some(new.clone());
+                        }
+                    }
+                    self.refresh_dirs(&[dir], ctx);
+                    self.status = format!("已重新命名為「{}」", new);
+                    self.log_actions.push(format!("rename {}", new));
+                }
+                Err(e) => self.status = format!("重新命名失敗：{}", e),
+            },
             Action::BatchRename => {
-                let sel = self.panes[pi].tab_ref().selected_paths();
+                let sel = self.panes[pi].tab().selected_paths();
                 if !sel.is_empty() {
                     self.rename_tool.open_with(sel);
                 }
             }
             Action::NewFolder => {
-                if let Some(d) = self.current_dir() {
+                if let Some(d) = self.current_dir_of(pi) {
                     match fsops::new_folder(&d) {
                         Ok(p) => {
-                            let t = self.tab();
+                            let t = self.panes[pi].tab_mut();
                             t.pending_select = p.file_name().map(|x| x.to_string_lossy().into_owned());
+                            t.pending_rename = true;
                             t.reload(ctx);
-                            self.single_rename = Some(SingleRename { text: "新資料夾".into(), path: p, first: true });
+                            self.log_actions.push("newfolder".into());
                         }
                         Err(e) => self.status = e,
                     }
+                } else {
+                    self.status = "請先進入一個資料夾".into();
                 }
             }
             Action::CopyPath => {
-                let sel = self.panes[pi].tab_ref().selected_paths();
-                let txt: Vec<String> = sel.iter().map(|p| p.display().to_string()).collect();
-                ctx.copy_text(txt.join("\r\n"));
-                self.status = "已複製路徑".into();
+                let txt: Vec<String> = self.targets(pi).iter().map(|p| p.display().to_string()).collect();
+                if !txt.is_empty() {
+                    ctx.copy_text(txt.join("\r\n"));
+                    self.status = "已複製路徑".into();
+                }
             }
             Action::Reveal(p) => {
-                let _ = platform::reveal(&p);
+                let r = if p.as_os_str().is_empty() {
+                    match self.current_dir_of(pi) {
+                        Some(d) => platform::open_default(&d),
+                        None => Ok(()),
+                    }
+                } else {
+                    platform::reveal(&p)
+                };
+                if let Err(e) = r {
+                    self.status = e;
+                }
             }
-            Action::OpenInOtherPane(p) => {
-                let other = if self.dual { 1 - pi } else { pi };
-                self.panes[other].tab().navigate(p, ctx);
-                self.active = other;
+            Action::Properties => {
+                let t = self.targets(pi);
+                if let Err(e) = platform::shell_verb(&t, "properties") {
+                    self.status = format!("無法顯示內容：{}", e);
+                }
+            }
+            Action::ShellMenu => {
+                let t = self.targets(pi);
+                self.log_actions.push("shellmenu".into());
+                if let Err(e) = platform::shell_menu(&t) {
+                    self.status = format!("無法顯示系統選單：{}", e);
+                }
+            }
+            Action::Pin(p) => self.toggle_pin(p),
+            Action::Drop { paths, dest, mov } => {
+                self.active = pi;
+                self.transfer(paths, dest, mov, ctx);
             }
         }
     }
 
-    fn begin_rename(&mut self) {
-        let sel = self.tab().selected_paths();
-        if sel.len() == 1 {
-            let name = sel[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            self.single_rename = Some(SingleRename { path: sel[0].clone(), text: name, first: true });
-        } else if sel.len() > 1 {
-            self.rename_tool.open_with(sel);
+    fn toggle_pin(&mut self, p: PathBuf) {
+        if let Some(i) = self.s.pinned.iter().position(|x| x == &p) {
+            self.s.pinned.remove(i);
+            self.status = "已取消釘選".into();
+        } else {
+            self.s.pinned.push(p);
+            self.status = "已釘選到快速存取".into();
+        }
+    }
+
+    pub fn run_cmd(&mut self, c: Cmd, ctx: &egui::Context, actions: &mut Vec<(usize, Action)>) {
+        let pi = self.active;
+        match c {
+            Cmd::NewTab => {
+                let p = self.panes[pi].tab().path.clone();
+                actions.push((pi, Action::OpenInNewTab(p)));
+            }
+            Cmd::CloseTab => {
+                let a = self.panes[pi].active;
+                self.panes[pi].close_tab(a);
+            }
+            Cmd::NextTab => {
+                let p = &mut self.panes[pi];
+                p.active = (p.active + 1) % p.tabs.len();
+            }
+            Cmd::Search => self.focus_search = Some(pi),
+            Cmd::Address => {
+                let t = self.tab();
+                t.editing_addr = true;
+                t.addr = t.path.display().to_string();
+                t.addr_first_set();
+            }
+            Cmd::Rename => actions.push((pi, Action::Rename)),
+            Cmd::Delete => actions.push((pi, Action::Trash)),
+            Cmd::Copy => actions.push((pi, Action::Copy)),
+            Cmd::Cut => actions.push((pi, Action::Cut)),
+            Cmd::Paste => actions.push((pi, Action::Paste)),
+            Cmd::SelectAll => self.tab().select_all(),
+            Cmd::NewFolder => actions.push((pi, Action::NewFolder)),
+            Cmd::Refresh => self.tab().reload(ctx),
+            Cmd::Back => self.tab().go_back(ctx),
+            Cmd::Forward => self.tab().go_fwd(ctx),
+            Cmd::Up => self.tab().go_up(ctx),
+            Cmd::SwitchPane => self.tab_switch = true,
+            Cmd::ToggleDual => self.s.dual = !self.s.dual,
+            Cmd::ToggleNav => self.s.show_nav = !self.s.show_nav,
+            Cmd::TogglePreview => self.s.show_preview = !self.s.show_preview,
+            Cmd::Settings => self.show_settings = !self.show_settings,
+            Cmd::ViewDetails => self.tab().view_mode = ViewMode::Details,
+            Cmd::ViewList => self.tab().view_mode = ViewMode::List,
+            Cmd::ViewGrid => self.tab().view_mode = ViewMode::Grid,
         }
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context, actions: &mut Vec<(usize, Action)>) {
-        let pi = self.active;
         let chord = platform::ctrl_v_down();
         let chord_edge = chord && !self.ctrl_v_was_down;
         self.ctrl_v_was_down = chord;
-        // 對話框優先
-        if self.confirm.is_some() || self.single_rename.is_some() {
+        if self.confirm.is_some() || self.capture.is_some() {
             return;
         }
-        let c = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
-        if c(Modifiers::COMMAND, Key::T) {
-            let p = self.panes[pi].tab_ref().path.clone();
-            let sh = self.show_hidden;
-            self.panes[pi].new_tab(p, ctx, sh);
-        }
-        if c(Modifiers::COMMAND, Key::W) {
-            let a = self.panes[pi].active;
-            self.panes[pi].close_tab(a);
-        }
-        if c(Modifiers::COMMAND, Key::F) {
-            self.focus_search = Some(pi);
-        }
-        if c(Modifiers::COMMAND, Key::L) {
-            self.focus_addr = Some(pi);
-        }
-        if c(Modifiers::NONE, Key::F3) {
-            self.show_preview = !self.show_preview;
-        }
-        if ctx.wants_keyboard_input() {
-            return;
-        }
-        if c(Modifiers::COMMAND | Modifiers::SHIFT, Key::Tab) {
-            let p = &mut self.panes[pi];
-            p.active = (p.active + p.tabs.len() - 1) % p.tabs.len();
-        } else if c(Modifiers::COMMAND, Key::Tab) {
-            let p = &mut self.panes[pi];
-            p.active = (p.active + 1) % p.tabs.len();
-        }
-        if std::mem::take(&mut self.tab_switch) && self.dual {
-            self.active = 1 - self.active;
-            // 切過去的窗格沒有游標時，選第一個項目
-            let t = self.panes[self.active].tab();
-            if t.cursor.is_none() && !t.view.is_empty() {
-                t.cursor = Some(0);
-                t.selected.insert(t.view[0]);
+        let typing = ctx.wants_keyboard_input();
+        // 修飾鍵多的先比對（Ctrl+Shift+N 不會被當成 Ctrl+N）
+        let mut cmds: Vec<(Cmd, egui::KeyboardShortcut)> = Cmd::ALL.iter().filter_map(|&c| self.s.shortcut(c).map(|k| (c, k))).collect();
+        let weight = |m: Modifiers| m.ctrl as u8 + m.command as u8 + m.shift as u8 + m.alt as u8;
+        cmds.sort_by_key(|(_, k)| std::cmp::Reverse(weight(k.modifiers)));
+        let global = [Cmd::NewTab, Cmd::CloseTab, Cmd::NextTab, Cmd::Search, Cmd::Address, Cmd::ToggleDual, Cmd::ToggleNav, Cmd::TogglePreview, Cmd::Settings, Cmd::Refresh];
+        let mut fired: Vec<Cmd> = vec![];
+        for (c, k) in cmds {
+            if typing && !global.contains(&c) {
+                continue;
+            }
+            if c == Cmd::SwitchPane && k.logical_key == Key::Tab && k.modifiers.is_none() {
+                continue; // 由 raw_input_hook 處理
+            }
+            if ctx.input_mut(|i| i.consume_shortcut(&k)) {
+                fired.push(c);
             }
         }
-        if c(Modifiers::COMMAND | Modifiers::SHIFT, Key::N) {
-            actions.push((pi, Action::NewFolder));
-        }
-        if c(Modifiers::NONE, Key::F2) {
-            actions.push((pi, Action::Rename));
-        }
-        if c(Modifiers::NONE, Key::Delete) {
-            actions.push((pi, Action::Trash));
-        }
-        // Ctrl+C/X/V 在 egui 中是 Copy/Cut/Paste 事件
-        let evs: Vec<egui::Event> = ctx.input(|i| i.events.clone());
-        let mut pasted = false;
-        for e in evs {
-            match e {
-                egui::Event::Copy => actions.push((pi, Action::Copy)),
-                egui::Event::Cut => actions.push((pi, Action::Cut)),
-                egui::Event::Paste(_) | egui::Event::Key { key: Key::V, pressed: true, modifiers: Modifiers { ctrl: true, .. }, .. } => {
-                    pasted = true;
+        if !typing {
+            // Ctrl+C/X/V 在 egui 中會變成 Copy/Cut/Paste 事件
+            let evs: Vec<egui::Event> = ctx.input(|i| i.events.clone());
+            let is_default = |c: Cmd| self.s.keys.get(c.id()).map(|v| v == c.default_key()).unwrap_or(true);
+            for e in evs {
+                match e {
+                    egui::Event::Copy if is_default(Cmd::Copy) => fired.push(Cmd::Copy),
+                    egui::Event::Cut if is_default(Cmd::Cut) => fired.push(Cmd::Cut),
+                    egui::Event::Paste(_) if is_default(Cmd::Paste) => fired.push(Cmd::Paste),
+                    _ => {}
                 }
-                _ => {}
+            }
+            if chord_edge && is_default(Cmd::Paste) {
+                fired.push(Cmd::Paste);
             }
         }
-        if chord_edge {
-            pasted = true;
+        fired.dedup();
+        let mut seen = vec![];
+        for c in fired {
+            if !seen.contains(&c) {
+                seen.push(c);
+                self.run_cmd(c, ctx, actions);
+            }
         }
-        if pasted {
-            actions.push((pi, Action::Paste));
+        if std::mem::take(&mut self.tab_switch) && self.s.dual {
+            self.active = 1 - self.active;
+            let t = self.panes[self.active].tab_mut();
+            if t.cursor.is_none() && !t.view.is_empty() {
+                t.set_cursor(0, false, false);
+            }
         }
-        let mut acts = vec![];
-        self.panes[pi].tab().handle_nav_keys(ctx, &mut acts);
-        actions.extend(acts.into_iter().map(|a| (pi, a)));
+        if !typing {
+            let pi = self.active;
+            let mut acts = vec![];
+            self.panes[pi].tab_mut().handle_nav_keys(ctx, &mut acts);
+            actions.extend(acts.into_iter().map(|a| (pi, a)));
+        }
     }
 
     fn update_mem(&mut self) {
         if self.mem_at.elapsed() > Duration::from_secs(1) {
             self.mem_at = Instant::now();
-            if let Some((ws, pr)) = platform::memory() {
-                self.mem_text = if pr > 0 {
-                    format!("記憶體 {}（私有 {}）", format_size(ws), format_size(pr))
-                } else {
-                    format!("記憶體 {}", format_size(ws))
-                };
+            if let Some((ws, _pr)) = platform::memory() {
+                self.mem_text = format!("記憶體 {}", format_size(ws));
             }
         }
     }
-}
 
-/// 窗格版面：單欄或左右雙欄（可拖曳分隔線）。
-/// 重點：兩個子 Ui 必須用不同的 id_salt，否則兩邊的 widget 自動 id 會相同，
-/// egui 以 id 對應矩形，左窗格的點擊會被右窗格同 id 的矩形取代而失效。
-#[allow(clippy::too_many_arguments)]
-pub fn layout_panes(
-    ui: &mut egui::Ui,
-    panes: &mut [Pane; 2],
-    split: &mut f32,
-    active: usize,
-    dual: bool,
-    focus_search: &mut Option<usize>,
-    focus_addr: &mut Option<usize>,
-    index: &Option<Arc<FileIndex>>,
-    sh: bool,
-    actions: &mut Vec<(usize, Action)>,
-) {
-    if !dual {
-        pane_ui(ui, &mut panes[0], 0, true, false, focus_search, focus_addr, index, sh, actions);
-        return;
-    }
-    let rect = ui.max_rect();
-    let gap = 8.0;
-    let x = rect.left() + (rect.width() * *split).round();
-    let lrect = egui::Rect::from_min_max(rect.min, egui::pos2(x - gap / 2.0, rect.bottom()));
-    let rrect = egui::Rect::from_min_max(egui::pos2(x + gap / 2.0, rect.top()), rect.max);
-    let srect = egui::Rect::from_min_max(egui::pos2(x - gap / 2.0, rect.top()), egui::pos2(x + gap / 2.0, rect.bottom()));
-    let sresp = ui.interact(srect, egui::Id::new("splitter"), egui::Sense::drag());
-    if sresp.dragged() {
-        if let Some(pos) = sresp.interact_pointer_pos() {
-            *split = ((pos.x - rect.left()) / rect.width()).clamp(0.2, 0.8);
-        }
-    }
-    if sresp.hovered() || sresp.dragged() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-    }
-    ui.painter().vline(x, rect.y_range(), ui.visuals().widgets.noninteractive.bg_stroke);
-    for (pi, r) in [(0usize, lrect), (1usize, rrect)] {
-        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("pane", pi)).max_rect(r).layout(egui::Layout::top_down(egui::Align::LEFT)));
-        child.set_clip_rect(r.intersect(ui.clip_rect()));
-        pane_ui(&mut child, &mut panes[pi], pi, active == pi, dual, focus_search, focus_addr, index, sh, actions);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn pane_ui(
-    ui: &mut egui::Ui,
-    pane: &mut Pane,
-    pi: usize,
-    is_active: bool,
-    dual: bool,
-    focus_search: &mut Option<usize>,
-    focus_addr: &mut Option<usize>,
-    index: &Option<Arc<FileIndex>>,
-    show_hidden: bool,
-    actions: &mut Vec<(usize, Action)>,
-) {
-    let ctx = ui.ctx().clone();
-    let full = ui.max_rect();
-    // 分頁列
-    ui.horizontal(|ui| {
-        let mut close = None;
-        let mut activate = None;
-        for (i, t) in pane.tabs.iter().enumerate() {
-            let mut title = t.title();
-            if title.chars().count() > 22 {
-                title = title.chars().take(20).collect::<String>() + "…";
+    // ───────────── 資料夾自動偵測變更 ─────────────
+    fn update_watch(&mut self, ctx: &egui::Context) {
+        if !self.s.auto_refresh {
+            if self.watcher.is_some() {
+                self.watcher = None;
+                self.watched.clear();
             }
-            let r = ui.selectable_label(i == pane.active, title);
-            if r.clicked() {
-                activate = Some(i);
-            }
-            if r.middle_clicked() {
-                close = Some(i);
-            }
-            if pane.tabs.len() > 1 && ui.small_button("×").on_hover_text("關閉分頁 (Ctrl+W)").clicked() {
-                close = Some(i);
-            }
+            return;
         }
-        if ui.small_button("＋").on_hover_text("新分頁 (Ctrl+T)").clicked() {
-            let p = pane.tab_ref().path.clone();
-            pane.new_tab(p, &ctx, show_hidden);
-            actions.push((pi, Action::Activate));
-        }
-        if let Some(i) = activate {
-            pane.active = i;
-            actions.push((pi, Action::Activate));
-        }
-        if let Some(i) = close {
-            pane.close_tab(i);
-        }
-    });
-    let tab = pane.tab();
-    tab.show_hidden = show_hidden;
-    // 工具列
-    ui.horizontal(|ui| {
-        if ui.add_enabled(!tab.back.is_empty(), egui::Button::new("⬅")).on_hover_text("上一頁 (Alt+←)").clicked() {
-            tab.go_back(&ctx);
-        }
-        if ui.add_enabled(!tab.fwd.is_empty(), egui::Button::new("➡")).on_hover_text("下一頁 (Alt+→)").clicked() {
-            tab.go_fwd(&ctx);
-        }
-        if ui.button("⬆").on_hover_text("上一層 (Backspace)").clicked() {
-            tab.go_up(&ctx);
-        }
-        if ui.button("⟳").on_hover_text("重新整理 (F5)").clicked() {
-            tab.reload(&ctx);
-        }
-        let addr_id = egui::Id::new(("addr", pi));
-        let search_w = 170.0;
-        let addr_w = (ui.available_width() - search_w - 3.0 * ui.spacing().item_spacing.x - 36.0).max(60.0);
-        let r = ui.add(egui::TextEdit::singleline(&mut tab.addr).id(addr_id).desired_width(addr_w).hint_text("輸入路徑後按 Enter"));
-        if *focus_addr == Some(pi) {
-            r.request_focus();
-            *focus_addr = None;
-        }
-        if r.gained_focus() {
-            actions.push((pi, Action::Activate));
-        }
-        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-            let s = tab.addr.trim().trim_matches('"').to_string();
-            let p = PathBuf::from(&s);
-            if s.is_empty() || s == "本機" {
-                tab.navigate(PathBuf::new(), &ctx);
-            } else if p.is_dir() {
-                tab.navigate(p, &ctx);
-            } else if p.is_file() {
-                if let Some(parent) = p.parent() {
-                    tab.navigate(parent.to_path_buf(), &ctx);
-                    tab.pending_select = p.file_name().map(|n| n.to_string_lossy().into_owned());
+        let mut want: Vec<PathBuf> = vec![];
+        for p in &self.panes {
+            for t in &p.tabs {
+                if t.mode == Mode::Dir && !platform::is_root_view(&t.path) && !want.contains(&t.path) {
+                    want.push(t.path.clone());
                 }
-            } else {
-                tab.status = format!("找不到路徑：{}", s);
             }
         }
-        let sid = egui::Id::new(("search", pi));
-        let sr = ui.add(egui::TextEdit::singleline(&mut tab.search_text).id(sid).desired_width(search_w).hint_text("🔍 搜尋子資料夾 (Ctrl+F)"));
-        if *focus_search == Some(pi) {
-            sr.request_focus();
-            *focus_search = None;
+        if want == self.watched {
+            return;
         }
-        if sr.gained_focus() {
-            actions.push((pi, Action::Activate));
-        }
-        if sr.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !tab.search_text.trim().is_empty() {
-            tab.start_search(&ctx, index.clone());
-        }
-        ui.menu_button("⚙", |ui| {
-            ui.checkbox(&mut tab.search_regex, "正規表示式");
-            let has_idx = index.as_ref().map(|i| tab.path.starts_with(&i.root)).unwrap_or(false);
-            ui.add_enabled(has_idx, egui::Checkbox::new(&mut tab.use_index, "使用索引（更快）"));
-            if !has_idx {
-                ui.weak("（工具 → 建立索引 後可用）");
+        use notify::Watcher;
+        if self.watcher.is_none() {
+            let (tx, rx) = mpsc::channel::<PathBuf>();
+            let ctx2 = ctx.clone();
+            let w = notify::recommended_watcher(move |r: notify::Result<notify::Event>| {
+                if let Ok(ev) = r {
+                    if matches!(ev.kind, notify::EventKind::Access(_)) {
+                        return;
+                    }
+                    for p in ev.paths {
+                        if let Some(d) = p.parent() {
+                            let _ = tx.send(d.to_path_buf());
+                        }
+                    }
+                    ctx2.request_repaint_after(Duration::from_millis(350));
+                }
+            });
+            match w {
+                Ok(w) => {
+                    self.watcher = Some(w);
+                    self.watch_rx = Some(rx);
+                }
+                Err(e) => {
+                    crate::log(&format!("watcher error {}", e));
+                    self.s.auto_refresh = false;
+                    return;
+                }
             }
-            ui.weak("支援 * ? 萬用字元，例：*.mp4");
-        });
-    });
-    // 篩選＋搜尋模式提示
-    ui.horizontal(|ui| {
-        if tab.mode == Mode::Search {
-            ui.label(format!("在「{}」中搜尋", tab.search_root.display()));
-            if ui.small_button("✖ 結束搜尋").clicked() {
-                tab.go_back(&ctx);
+        }
+        let w = self.watcher.as_mut().unwrap();
+        for old in &self.watched {
+            if !want.contains(old) {
+                let _ = w.unwatch(old);
             }
         }
-        let fr = ui.add(egui::TextEdit::singleline(&mut tab.filter).desired_width(160.0).hint_text("篩選目前清單…"));
-        if fr.changed() {
-            tab.rebuild_view();
+        for new in &want {
+            if !self.watched.contains(new) {
+                if let Err(e) = w.watch(new, notify::RecursiveMode::NonRecursive) {
+                    crate::log(&format!("watch {} failed: {}", new.display(), e));
+                }
+            }
         }
-        if tab.loading {
-            ui.spinner();
-        }
-    });
-    let mut acts = vec![];
-    tab.list_ui(ui, pi, &mut acts);
-    actions.extend(acts.into_iter().map(|a| (pi, a)));
-    if dual && is_active {
-        ui.painter().rect_stroke(full.shrink(1.0), 4.0, egui::Stroke::new(1.5_f32, ui.visuals().selection.stroke.color), egui::StrokeKind::Inside);
+        self.watched = want;
     }
-}
 
-impl eframe::App for App {
-    /// 在 egui 處理焦點之前攔截 Tab：沒有文字框焦點時用來切換左右窗格，
-    /// 不讓 egui 把焦點移到按鈕上（否則 Enter 會按到按鈕）。
-    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        if ctx.wants_keyboard_input() || self.confirm.is_some() || self.single_rename.is_some() {
+    fn poll_watch(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.watch_rx {
+            while let Ok(d) = rx.try_recv() {
+                self.watch_pending.entry(d).or_insert_with(Instant::now);
+            }
+        }
+        if self.watch_pending.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let ready: Vec<PathBuf> = self.watch_pending.iter().filter(|(_, t)| now.duration_since(**t) >= Duration::from_millis(300)).map(|(p, _)| p.clone()).collect();
+        for d in &ready {
+            self.watch_pending.remove(d);
+            for p in &mut self.panes {
+                for t in &mut p.tabs {
+                    if t.path == *d {
+                        if t.last_auto.elapsed() < Duration::from_millis(800) {
+                            // 太頻繁：稍後再處理
+                            self.watch_pending.insert(d.clone(), now);
+                            continue;
+                        }
+                        t.last_auto = now;
+                        t.reload_soft(ctx);
+                        crate::log(&format!("auto-refresh {}", d.display()));
+                    }
+                }
+            }
+        }
+        if !self.watch_pending.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(320));
+        }
+    }
+
+    // ───────────── 設定儲存 ─────────────
+    fn sync_state(&mut self) {
+        self.s.panes = self
+            .panes
+            .iter()
+            .map(|p| PaneState {
+                tabs: p.tabs.iter().map(|t| TabState { path: if t.mode == Mode::Search { t.search_root.clone() } else { t.path.clone() }, view: t.view_mode }).collect(),
+                active: p.active,
+            })
+            .collect();
+        self.s.active_pane = self.active;
+    }
+
+    fn maybe_save(&mut self, force: bool) {
+        if !self.persist {
+            return;
+        }
+        if !force && self.save_check.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.save_check = Instant::now();
+        self.sync_state();
+        if self.saved.as_ref() != Some(&self.s) {
+            match self.s.save() {
+                Ok(()) => {
+                    crate::log("settings saved");
+                    self.saved = Some(self.s.clone());
+                }
+                Err(e) => crate::log(&format!("settings save failed: {}", e)),
+            }
+        }
+    }
+
+    /// raw_input_hook：Tab 切窗格、設定快捷鍵時擷取按鍵
+    pub fn raw_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(c) = self.capture {
+            let mut got = None;
+            raw.events.retain(|e| match e {
+                egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                    got = Some((*key, *modifiers));
+                    false
+                }
+                egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => false,
+                _ => true,
+            });
+            if let Some((k, m)) = got {
+                if k == Key::Escape && m.is_none() {
+                    self.capture = None;
+                } else {
+                    self.s.keys.insert(c.id().to_string(), format_shortcut(m, k));
+                    self.capture = None;
+                }
+            }
+            return;
+        }
+        if ctx.wants_keyboard_input() || self.confirm.is_some() {
+            return;
+        }
+        let tab_is_switch = self.s.shortcut(Cmd::SwitchPane).map(|k| k.logical_key == Key::Tab && k.modifiers.is_none()).unwrap_or(false);
+        if !tab_is_switch {
             return;
         }
         raw.events.retain(|e| match e {
@@ -607,24 +784,44 @@ impl eframe::App for App {
         });
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.frame_no += 1;
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        let key = (self.s.theme, self.s.accent, self.s.font_size, self.s.ui_scale);
+        if self.applied != Some(key) {
+            self.applied = Some(key);
+            theme::apply(ctx, &self.s);
+        }
+        let dark = ctx.style().visuals.dark_mode;
+        if self.dark != Some(dark) {
+            self.dark = Some(dark);
+            platform::style_window(dark);
+        }
+    }
+
+    /// 每一格的完整 UI（eframe 與測試共用）
+    pub fn ui(&mut self, ctx: &egui::Context) {
+        self.apply_theme(ctx);
         // 非文字框的焦點（按鈕等）一律放掉，讓方向鍵/Enter 操作清單
-        let no_windows = self.confirm.is_none() && self.single_rename.is_none() && !self.rename_tool.open && !self.dupes.open && !self.space.open;
+        let no_windows = self.confirm.is_none() && !self.rename_tool.open && !self.dupes.open && !self.space.open && !self.show_settings;
         if no_windows && !ctx.wants_keyboard_input() {
             if let Some(id) = ctx.memory(|m| m.focused()) {
                 ctx.memory_mut(|m| m.surrender_focus(id));
             }
         }
         // 1. 背景工作
+        let sh = self.s.show_hidden;
         for p in &mut self.panes {
             for t in &mut p.tabs {
+                if t.show_hidden != sh {
+                    t.show_hidden = sh;
+                    t.mark_dirty();
+                }
                 t.poll();
             }
         }
         self.preview.poll(ctx);
         self.dupes.poll();
         self.space.poll();
+        self.poll_watch(ctx);
         if let Some(rx) = &self.ops_rx {
             if let Ok(done) = rx.try_recv() {
                 self.ops_rx = None;
@@ -633,29 +830,25 @@ impl eframe::App for App {
                 if !done.trashed.is_empty() {
                     self.dupes.remove_trashed(&done.trashed);
                 }
-                for pi in 0..2 {
-                    if let Some(s) = &done.select {
-                        let t = self.panes[pi].tab();
+                if let Some(s) = &done.select {
+                    for p in &mut self.panes {
+                        let t = p.tab_mut();
                         if done.refresh.first() == Some(&t.path) {
                             t.pending_select = Some(s.clone());
                         }
                     }
-                    self.panes[pi].refresh_dirs(&done.refresh, ctx);
                 }
+                let r = done.refresh.clone();
+                self.refresh_dirs(&r, ctx);
             }
         }
         if let Some(rx) = &self.index_job.rx {
             if let Ok(r) = rx.try_recv() {
                 self.index_job.rx = None;
+                self.busy = None;
                 match r {
                     Ok(i) => {
-                        self.status = format!(
-                            "索引完成：{} 項，{:.1} 秒，佔記憶體約 {}（已存到 {}）",
-                            i.len(),
-                            i.built_in.as_secs_f64(),
-                            format_size(i.memory_bytes() as u64),
-                            FileIndex::default_file(&i.root).display()
-                        );
+                        self.status = format!("索引完成：{} 項，{:.1} 秒，約 {}", i.len(), i.built_in.as_secs_f64(), format_size(i.memory_bytes() as u64));
                         crate::log(&format!("index entries={} ms={:.0}", i.len(), i.built_in.as_secs_f64() * 1000.0));
                         self.index = Some(Arc::new(i));
                         for p in &mut self.panes {
@@ -673,8 +866,7 @@ impl eframe::App for App {
         }
         self.startup(ctx);
         if let Some(t) = self.exit_at {
-            let lt = self.panes[0].tab_ref();
-            if Instant::now() >= t && !lt.loading {
+            if Instant::now() >= t && !self.panes[0].tab().loading {
                 if let Some((ws, pr)) = platform::memory() {
                     crate::log(&format!("mem_at_exit ws={} private={}", ws, pr));
                 }
@@ -684,169 +876,78 @@ impl eframe::App for App {
             }
         }
         if self.args.exit_after_list && self.args.search.is_some() && self.exit_at.is_none() && !self.startup_pending {
-            let lt = self.panes[0].tab_ref();
+            let lt = self.panes[0].tab();
             if lt.mode == Mode::Search && !lt.loading {
                 self.exit_at = Some(Instant::now() + Duration::from_millis(800));
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
+        }
+        if !self.s.dual {
+            self.active = 0;
         }
 
         // 2. 快捷鍵
         let mut actions: Vec<(usize, Action)> = vec![];
         self.handle_keys(ctx, &mut actions);
         self.update_mem();
+        self.update_watch(ctx);
 
-        // 3. 選單
-        egui::TopBottomPanel::top("menu").show(ctx, |ui| {
-            egui::menu::bar(ui, |ui| {
-                let pi = self.active;
-                ui.menu_button("檔案", |ui| {
-                    if ui.button("新分頁\tCtrl+T").clicked() {
-                        let p = self.panes[pi].tab_ref().path.clone();
-                        let sh = self.show_hidden;
-                        self.panes[pi].new_tab(p, ctx, sh);
-                        ui.close_menu();
-                    }
-                    if ui.button("關閉分頁\tCtrl+W").clicked() {
-                        let a = self.panes[pi].active;
-                        self.panes[pi].close_tab(a);
-                        ui.close_menu();
-                    }
-                    if ui.button("新資料夾\tCtrl+Shift+N").clicked() {
-                        actions.push((pi, Action::NewFolder));
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("結束").clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                });
-                ui.menu_button("編輯", |ui| {
-                    for (l, a) in [
-                        ("複製\tCtrl+C", Action::Copy),
-                        ("剪下\tCtrl+X", Action::Cut),
-                        ("貼上\tCtrl+V", Action::Paste),
-                        ("重新命名\tF2", Action::Rename),
-                        ("移到資源回收筒\tDel", Action::Trash),
-                        ("複製路徑", Action::CopyPath),
-                    ] {
-                        if ui.button(l).clicked() {
-                            actions.push((pi, a));
-                            ui.close_menu();
-                        }
-                    }
-                    if ui.button("全選\tCtrl+A").clicked() {
-                        self.panes[pi].tab().select_all();
-                        ui.close_menu();
-                    }
-                });
-                ui.menu_button("檢視", |ui| {
-                    ui.checkbox(&mut self.dual, "雙視窗");
-                    ui.checkbox(&mut self.show_preview, "預覽面板\tF3");
-                    if ui.checkbox(&mut self.show_hidden, "顯示隱藏檔").changed() {
-                        for p in &mut self.panes {
-                            for t in &mut p.tabs {
-                                t.show_hidden = self.show_hidden;
-                                t.rebuild_view();
-                            }
-                        }
-                    }
-                    ui.separator();
-                    egui::widgets::global_theme_preference_buttons(ui);
-                });
-                ui.menu_button("工具", |ui| {
-                    if ui.button("搜尋\tCtrl+F").clicked() {
-                        self.focus_search = Some(pi);
-                        ui.close_menu();
-                    }
-                    if ui.button("批次改名…").clicked() {
-                        actions.push((pi, Action::BatchRename));
-                        ui.close_menu();
-                    }
-                    if ui.button("重複檔檢查…").clicked() {
-                        if self.dupes.root.is_empty() || !self.dupes.running() {
-                            self.dupes.root = self.current_dir().map(|p| p.display().to_string()).unwrap_or_default();
-                        }
-                        self.dupes.open = true;
-                        ui.close_menu();
-                    }
-                    if ui.button("資料夾空間分析…").clicked() {
-                        if !self.space.running() {
-                            self.space.root = self.current_dir().map(|p| p.display().to_string()).unwrap_or_default();
-                        }
-                        self.space.open = true;
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    let running = self.index_job.rx.is_some();
-                    if ui.add_enabled(!running, egui::Button::new("為目前資料夾建立搜尋索引")).clicked() {
-                        if let Some(d) = self.current_dir() {
-                            self.index_job.start(&d, ctx);
-                        }
-                        ui.close_menu();
-                    }
-                    if ui.add_enabled(!running, egui::Button::new("載入目前資料夾的已存索引")).clicked() {
-                        if let Some(d) = self.current_dir() {
-                            match FileIndex::load(&FileIndex::default_file(&d)) {
-                                Ok(i) => {
-                                    self.status = format!("已載入索引：{} 項", i.len());
-                                    self.index = Some(Arc::new(i));
-                                }
-                                Err(e) => self.status = format!("沒有可用的索引：{}", e),
-                            }
-                        }
-                        ui.close_menu();
-                    }
-                    if running && ui.button("取消建立索引").clicked() {
-                        self.index_job.cancel.store(true, Ordering::Relaxed);
-                        ui.close_menu();
-                    }
-                    if let Some(i) = &self.index {
-                        ui.weak(format!("目前索引：{}（{} 項）", i.root.display(), i.len()));
-                    }
-                });
-                ui.menu_button("說明", |ui| {
-                    if ui.button("快捷鍵").clicked() {
-                        self.show_help = true;
-                        ui.close_menu();
-                    }
-                });
-            });
-        });
-
+        // 3. 指令列
+        self.command_bar(ctx, &mut actions);
         // 4. 狀態列
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let t = self.panes[self.active].tab_ref();
-                ui.label(&t.status);
-                if !t.selected.is_empty() {
-                    let sz: u64 = t.selected.iter().map(|&i| t.entries[i as usize].size).sum();
-                    ui.separator();
-                    ui.label(format!("已選取 {} 項（{}）", t.selected.len(), format_size(sz)));
-                }
-                if let Some(b) = &self.busy {
-                    ui.separator();
-                    ui.spinner();
-                    ui.label(b);
-                }
-                if !self.status.is_empty() {
-                    ui.separator();
-                    ui.label(&self.status);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak(&self.mem_text);
-                    if let Some((p, cut)) = &self.clip {
-                        ui.weak(format!("剪貼簿：{} 項（{}）", p.len(), if *cut { "剪下" } else { "複製" }));
-                    }
-                });
-            });
-        });
+        self.status_bar(ctx);
 
-        // 5. 預覽
-        if self.show_preview {
-            egui::SidePanel::right("preview").resizable(true).default_width(380.0).min_width(220.0).show(ctx, |ui| {
-                self.preview.ui(ui);
-            });
+        // 5. 導覽窗格
+        let mut nreqs = vec![];
+        if self.s.show_nav {
+            let cur = self.panes[self.active].tab().path.clone();
+            let mut acts = vec![];
+            let r = egui::SidePanel::left("nav")
+                .resizable(true)
+                .default_width(self.s.nav_width)
+                .width_range(140.0..=480.0)
+                .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(6, 4)))
+                .show(ctx, |ui| nav_ui(ui, &self.nav_items, &self.s, &cur, &mut nreqs, &mut acts));
+            self.s.nav_width = r.response.rect.width().round();
+            rec(|| "nav.panel".into(), r.response.rect);
+            let a = self.active;
+            actions.extend(acts.into_iter().map(|x| (a, x)));
+        }
+        for r in nreqs {
+            let pi = self.active;
+            match r {
+                NavReq::Go(p) => {
+                    self.panes[pi].tab_mut().navigate(p, ctx);
+                }
+                NavReq::NewTab(p) => actions.push((pi, Action::OpenInNewTab(p))),
+                NavReq::OtherPane(p) => actions.push((pi, Action::OpenInOtherPane(p))),
+                NavReq::TogglePin(p) => self.toggle_pin(p),
+                NavReq::Unpin(i) => {
+                    if i < self.s.pinned.len() {
+                        self.s.pinned.remove(i);
+                    }
+                }
+                NavReq::MovePin(i, d) => {
+                    let j = i as isize + d;
+                    if j >= 0 && (j as usize) < self.s.pinned.len() {
+                        self.s.pinned.swap(i, j as usize);
+                    }
+                }
+                NavReq::Reveal(p) => {
+                    let _ = platform::open_default(&p);
+                }
+            }
+        }
+
+        // 6. 預覽
+        if self.s.show_preview {
+            let r = egui::SidePanel::right("preview")
+                .resizable(true)
+                .default_width(self.s.preview_width)
+                .width_range(200.0..=900.0)
+                .show(ctx, |ui| self.preview.ui(ui));
+            self.s.preview_width = r.response.rect.width().round();
+            rec(|| "preview.panel".into(), r.response.rect);
         }
         if let Some(p) = self.preview.open_request.take() {
             if let Err(e) = platform::open_default(&p) {
@@ -854,24 +955,23 @@ impl eframe::App for App {
             }
         }
 
-        // 6. 窗格
-        let index = self.index.clone();
-        let (dual, active, sh) = (self.dual, self.active, self.show_hidden);
-        if !dual {
-            self.active = 0;
+        // 7. 窗格
+        if self.panes.iter().any(|p| p.tab().view_mode == ViewMode::Grid) {
+            self.thumbs.begin_frame(ctx);
         }
-        let split = &mut self.split;
-        let panes = &mut self.panes;
-        let (fs, fa) = (&mut self.focus_search, &mut self.focus_addr);
-        egui::CentralPanel::default().show(ctx, |ui| {
-            layout_panes(ui, panes, split, active, dual, fs, fa, &index, sh, &mut actions);
+        let index = self.index.clone();
+        let fs = self.focus_search.take();
+        egui::CentralPanel::default().frame(egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(6, 4))).show(ctx, |ui| {
+            self.layout_panes(ui, &index, fs, &mut actions);
         });
 
         for (pi, a) in actions {
             self.handle_action(pi, a, ctx);
         }
+        self.drag_feedback(ctx);
+        self.external_drop(ctx);
 
-        // 7. 對話框與工具視窗
+        // 8. 對話框與工具視窗
         let mut reqs: Vec<ToolReq> = vec![];
         if self.rename_tool.open {
             let mut open = true;
@@ -890,66 +990,563 @@ impl eframe::App for App {
         }
         for r in reqs {
             match r {
-                ToolReq::ConfirmTrash(p) => self.confirm = Some(Confirm::Trash { paths: p, from_dupes: true }),
+                ToolReq::ConfirmTrash(p) => self.confirm = Some(Confirm::Trash { paths: p }),
                 ToolReq::ConfirmRename => self.confirm = Some(Confirm::Rename),
-                ToolReq::Refresh(dirs) => {
-                    for p in &mut self.panes {
-                        p.refresh_dirs(&dirs, ctx);
-                    }
-                }
+                ToolReq::Refresh(dirs) => self.refresh_dirs(&dirs, ctx),
                 ToolReq::Navigate(p) => {
                     let a = self.active;
-                    self.panes[a].tab().navigate(p, ctx);
+                    self.panes[a].tab_mut().navigate(p, ctx);
                 }
             }
         }
-        self.dialogs(ctx);
-        if self.show_help {
-            let mut open = true;
-            egui::Window::new("快捷鍵").open(&mut open).resizable(false).show(ctx, |ui| {
-                egui::Grid::new("keys").num_columns(2).show(ui, |ui| {
-                    for (k, d) in [
-                        ("Ctrl+T / Ctrl+W", "新分頁／關閉分頁"),
-                        ("Ctrl+Tab", "切換分頁"),
-                        ("Tab", "切換左右窗格"),
-                        ("Ctrl+F", "搜尋（Enter 開始）"),
-                        ("Ctrl+L", "網址列"),
-                        ("F2", "重新命名（多選＝批次改名）"),
-                        ("Del", "移到資源回收筒（會先確認）"),
-                        ("Ctrl+C / X / V", "複製／剪下／貼上"),
-                        ("Ctrl+A", "全選"),
-                        ("Ctrl+Shift+N", "新資料夾"),
-                        ("Enter / Backspace", "開啟／上一層"),
-                        ("Alt+← / Alt+→", "上一頁／下一頁"),
-                        ("F3", "預覽面板"),
-                        ("F5", "重新整理"),
-                        ("Esc", "取消讀取或清除選取"),
-                    ] {
-                        ui.strong(k);
-                        ui.label(d);
-                        ui.end_row();
-                    }
-                });
-            });
-            self.show_help &= open;
+        if self.show_settings {
+            self.settings_window(ctx);
         }
+        self.dialogs(ctx);
 
-        // 8. 預覽目標
-        if self.show_preview {
-            let t = self.panes[self.active].tab_ref();
+        // 9. 預覽目標
+        if self.s.show_preview {
+            let t = self.panes[self.active].tab();
             let target = t.cursor_entry().filter(|_| !platform::is_root_view(&t.path) || t.mode == Mode::Search).map(|e| (e.path.to_path_buf(), e.is_dir));
             self.preview.set_target(target, ctx);
         }
-        let _ = Color32::WHITE;
+        self.maybe_save(false);
     }
-}
 
-impl App {
+    fn drag_feedback(&mut self, ctx: &egui::Context) {
+        let Some(pl) = egui::DragAndDrop::payload::<DragPayload>(ctx) else {
+            self.dragging_out = false;
+            return;
+        };
+        let pos = ctx.input(|i| i.pointer.latest_pos());
+        let down = ctx.input(|i| i.pointer.primary_down());
+        let screen = ctx.screen_rect();
+        // 拖出視窗：交給 Windows OLE 拖放（可拖到檔案總管／桌面）
+        if let Some(p) = pos {
+            if down && !screen.shrink(2.0).contains(p) && !self.dragging_out {
+                self.dragging_out = true;
+                if cfg!(windows) {
+                    let paths = pl.paths.clone();
+                    egui::DragAndDrop::clear_payload(ctx);
+                    let r = platform::drag_out(&paths);
+                    crate::log(&format!("drag_out result {:?}", r));
+                    if let Some(eff) = r {
+                        if eff != 0 {
+                            self.status = format!("已拖放 {} 個項目到外部", paths.len());
+                            let dirs: Vec<PathBuf> = paths.iter().filter_map(|p| p.parent().map(|x| x.to_path_buf())).collect();
+                            self.refresh_dirs(&dirs, ctx);
+                        }
+                    }
+                    return;
+                }
+            }
+            if screen.contains(p) {
+                self.dragging_out = false;
+            }
+            let m = ctx.input(|i| i.modifiers);
+            let hint = if m.command || m.ctrl { "複製" } else if m.shift { "移動" } else { "預設：同磁碟移動、跨磁碟複製（Ctrl 複製／Shift 移動）" };
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("dragtip")));
+            let text = format!("{} {} 個項目 · {}", ph::FILES, pl.paths.len(), hint);
+            let font = FontId::proportional(13.0);
+            let tc = ctx.style().visuals.text_color();
+            let g = ctx.fonts(|f| f.layout_no_wrap(text, font, tc));
+            let r = Rect::from_min_size(p + Vec2::new(16.0, 18.0), g.size() + Vec2::new(16.0, 10.0));
+            painter.rect_filled(r, 6.0, ctx.style().visuals.window_fill);
+            painter.rect_stroke(r, 6.0, Stroke::new(1.0_f32, theme::accent(&self.s)), egui::StrokeKind::Inside);
+            painter.galley(r.min + Vec2::new(8.0, 5.0), g, Color32::WHITE);
+        }
+    }
+
+    fn external_drop(&mut self, ctx: &egui::Context) {
+        let files: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        if files.is_empty() {
+            return;
+        }
+        let pos = ctx.input(|i| i.pointer.latest_pos());
+        let pi = match pos {
+            Some(p) if self.s.dual && self.pane_rects[1].contains(p) => 1,
+            Some(p) if self.pane_rects[0].contains(p) => 0,
+            _ => self.active,
+        };
+        match self.current_dir_of(pi) {
+            Some(d) => self.transfer(files, d, false, ctx),
+            None => self.status = "請先進入要放入的資料夾".into(),
+        }
+    }
+
+    fn layout_panes(&mut self, ui: &mut egui::Ui, index: &Option<Arc<FileIndex>>, fs: Option<usize>, actions: &mut Vec<(usize, Action)>) {
+        let rect = ui.max_rect();
+        if !self.s.dual {
+            self.pane_rects = [rect, Rect::NOTHING];
+            let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("pane", 0)).max_rect(rect).layout(egui::Layout::top_down(egui::Align::LEFT)));
+            self.pane_ui(&mut child, 0, index, fs, actions);
+            return;
+        }
+        let gap = 10.0;
+        let x = rect.left() + (rect.width() * self.s.split).round();
+        let lrect = Rect::from_min_max(rect.min, Pos2::new(x - gap / 2.0, rect.bottom()));
+        let rrect = Rect::from_min_max(Pos2::new(x + gap / 2.0, rect.top()), rect.max);
+        let srect = Rect::from_min_max(Pos2::new(x - gap / 2.0, rect.top()), Pos2::new(x + gap / 2.0, rect.bottom()));
+        let sresp = ui.interact(srect, egui::Id::new("splitter"), Sense::click_and_drag());
+        rec(|| "splitter".into(), srect);
+        if sresp.dragged() {
+            if let Some(pos) = sresp.interact_pointer_pos() {
+                self.s.split = ((pos.x - rect.left()) / rect.width()).clamp(0.2, 0.8);
+            }
+        }
+        if sresp.double_clicked() {
+            self.s.split = 0.5;
+        }
+        if sresp.hovered() || sresp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            ui.painter().vline(x, rect.y_range().shrink(40.0), Stroke::new(2.0_f32, theme::accent(&self.s)));
+        }
+        self.pane_rects = [lrect, rrect];
+        for (pi, r) in [(0usize, lrect), (1usize, rrect)] {
+            let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("pane", pi)).max_rect(r).layout(egui::Layout::top_down(egui::Align::LEFT)));
+            child.set_clip_rect(r.intersect(ui.clip_rect()));
+            self.pane_ui(&mut child, pi, index, fs, actions);
+        }
+    }
+
+    fn pane_ui(&mut self, ui: &mut egui::Ui, pi: usize, index: &Option<Arc<FileIndex>>, fs: Option<usize>, actions: &mut Vec<(usize, Action)>) {
+        let ctx = ui.ctx().clone();
+        let full = ui.max_rect();
+        let is_active = self.active == pi;
+        let mut acts = vec![];
+        let mut new_tab = false;
+        let has_index = index.as_ref().map(|i| self.panes[pi].tab().path.starts_with(&i.root)).unwrap_or(false);
+        self.panes[pi].tabs_ui(ui, pi, &self.s, &mut new_tab, &mut acts);
+        if new_tab {
+            let p = self.panes[pi].tab().path.clone();
+            acts.push(Action::OpenInNewTab(p));
+        }
+        ui.add_space(2.0);
+        self.panes[pi].nav_ui(ui, pi, &self.s, has_index, index.clone(), &mut acts);
+        if fs == Some(pi) {
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new(("search", pi))));
+        }
+        ui.add_space(4.0);
+        // 內容卡片
+        let body = ui.available_rect_before_wrap();
+        let vis = ui.visuals().clone();
+        ui.painter().rect_filled(body, 8.0, vis.extreme_bg_color);
+        let stroke = if self.s.dual && is_active { Stroke::new(1.5_f32, theme::accent(&self.s).gamma_multiply(0.7)) } else { vis.widgets.noninteractive.bg_stroke };
+        let inner = body.shrink2(Vec2::new(4.0, 4.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("body", pi)).max_rect(inner).layout(egui::Layout::top_down(egui::Align::LEFT)));
+        child.set_clip_rect(inner.intersect(ui.clip_rect()));
+        let mut lc = ListCtx { pane_id: pi, active: is_active, tz: self.tz, thumbs: &mut self.thumbs };
+        self.panes[pi].tab_mut().list_ui(&mut child, &mut self.s, &mut lc, &mut acts);
+        ui.painter().rect_stroke(body, 8.0, stroke, egui::StrokeKind::Inside);
+        let _ = full;
+        actions.extend(acts.into_iter().map(|a| (pi, a)));
+    }
+
+    fn cmd_button(&self, ui: &mut egui::Ui, icon: &str, text: &str, tip: String, enabled: bool, selected: bool, name: &str) -> bool {
+        let label = if self.s.show_button_text && !text.is_empty() { format!("{}  {}", icon, text) } else { icon.to_string() };
+        let b = egui::Button::new(egui::RichText::new(label).size(self.s.font_size)).frame(selected).selected(selected).min_size(Vec2::new(32.0, 32.0));
+        let b = if selected { b } else { b.frame(false) };
+        let r = ui.add_enabled(enabled, b).on_hover_text(tip);
+        rec(|| format!("cmd.{}", name), r.rect);
+        r.clicked()
+    }
+
+    fn command_bar(&mut self, ctx: &egui::Context, actions: &mut Vec<(usize, Action)>) {
+        let pi = self.active;
+        egui::TopBottomPanel::top("cmdbar").frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(8, 6))).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let has_sel = { let t = self.panes[pi].tab(); t.has_selection() || t.cursor.is_some() };
+                let in_dir = self.current_dir_of(pi).is_some();
+                let font = self.s.font_size;
+                let new_label = if self.s.show_button_text { format!("{}  新增  {}", ph::PLUS_CIRCLE, ph::CARET_DOWN) } else { format!("{} {}", ph::PLUS_CIRCLE, ph::CARET_DOWN) };
+                let r = ui.menu_button(egui::RichText::new(new_label).size(font), |ui| {
+                    if ui.add_enabled(in_dir, egui::Button::new(format!("{}  資料夾", ph::FOLDER_SIMPLE_PLUS)).shortcut_text(self.s.shortcut_text(Cmd::NewFolder))).clicked() {
+                        actions.push((pi, Action::NewFolder));
+                        ui.close_menu();
+                    }
+                    if ui.add(egui::Button::new(format!("{}  分頁", ph::PLUS)).shortcut_text(self.s.shortcut_text(Cmd::NewTab))).clicked() {
+                        let p = self.panes[pi].tab().path.clone();
+                        actions.push((pi, Action::OpenInNewTab(p)));
+                        ui.close_menu();
+                    }
+                });
+                rec(|| "cmd.new".into(), r.response.rect);
+                ui.separator();
+                if self.cmd_button(ui, ph::SCISSORS, "剪下", format!("剪下 ({})", self.s.shortcut_text(Cmd::Cut)), has_sel, false, "cut") {
+                    actions.push((pi, Action::Cut));
+                }
+                if self.cmd_button(ui, ph::COPY, "複製", format!("複製 ({})", self.s.shortcut_text(Cmd::Copy)), has_sel, false, "copy") {
+                    actions.push((pi, Action::Copy));
+                }
+                if self.cmd_button(ui, ph::CLIPBOARD, "貼上", format!("貼上 ({})", self.s.shortcut_text(Cmd::Paste)), in_dir, false, "paste") {
+                    actions.push((pi, Action::Paste));
+                }
+                if self.cmd_button(ui, ph::PENCIL_SIMPLE, "重新命名", format!("重新命名 ({})，多選時為批次改名", self.s.shortcut_text(Cmd::Rename)), has_sel, false, "rename") {
+                    actions.push((pi, Action::Rename));
+                }
+                if self.cmd_button(ui, ph::TRASH, "刪除", format!("移到資源回收筒 ({})，會先確認", self.s.shortcut_text(Cmd::Delete)), has_sel, false, "delete") {
+                    actions.push((pi, Action::Trash));
+                }
+                ui.separator();
+                let sort_label = if self.s.show_button_text { format!("{}  排序  {}", ph::SORT_ASCENDING, ph::CARET_DOWN) } else { format!("{} {}", ph::SORT_ASCENDING, ph::CARET_DOWN) };
+                let r = ui.menu_button(egui::RichText::new(sort_label).size(font), |ui| {
+                    let t = self.panes[pi].tab_mut();
+                    let mut ch = false;
+                    for (k, l) in [(SortKey::Name, "名稱"), (SortKey::Modified, "修改日期"), (SortKey::Kind, "類型"), (SortKey::Size, "大小")] {
+                        ch |= ui.radio_value(&mut t.sort, k, l).clicked();
+                    }
+                    ui.separator();
+                    ch |= ui.radio_value(&mut t.desc, false, "遞增").clicked();
+                    ch |= ui.radio_value(&mut t.desc, true, "遞減").clicked();
+                    if ch {
+                        t.mark_dirty();
+                        ui.close_menu();
+                    }
+                });
+                rec(|| "cmd.sort".into(), r.response.rect);
+                let vm = self.panes[pi].tab().view_mode;
+                let view_icon = match vm {
+                    ViewMode::Details => ph::ROWS,
+                    ViewMode::List => ph::LIST,
+                    ViewMode::Grid => ph::SQUARES_FOUR,
+                };
+                let view_label = if self.s.show_button_text { format!("{}  檢視  {}", view_icon, ph::CARET_DOWN) } else { format!("{} {}", view_icon, ph::CARET_DOWN) };
+                let r = ui.menu_button(egui::RichText::new(view_label).size(font), |ui| {
+                    for (m, icon, c) in [(ViewMode::Details, ph::ROWS, Cmd::ViewDetails), (ViewMode::List, ph::LIST, Cmd::ViewList), (ViewMode::Grid, ph::SQUARES_FOUR, Cmd::ViewGrid)] {
+                        let sel = self.panes[pi].tab().view_mode == m;
+                        if ui.add(egui::Button::new(format!("{}  {}", icon, m.label())).selected(sel).shortcut_text(self.s.shortcut_text(c))).clicked() {
+                            self.panes[pi].tab_mut().view_mode = m;
+                            ui.close_menu();
+                        }
+                    }
+                    ui.separator();
+                    ui.checkbox(&mut self.s.show_nav, format!("{}  導覽窗格", ph::SIDEBAR));
+                    ui.checkbox(&mut self.s.show_preview, format!("{}  預覽窗格", ph::EYE));
+                    ui.checkbox(&mut self.s.dual, format!("{}  雙窗格", ph::SQUARE_SPLIT_HORIZONTAL));
+                    ui.checkbox(&mut self.s.show_hidden, format!("{}  隱藏的項目", ph::EYE_SLASH));
+                });
+                rec(|| "cmd.view".into(), r.response.rect);
+                let tools_label = if self.s.show_button_text { format!("{}  工具  {}", ph::WRENCH, ph::CARET_DOWN) } else { format!("{} {}", ph::WRENCH, ph::CARET_DOWN) };
+                let r = ui.menu_button(egui::RichText::new(tools_label).size(font), |ui| {
+                    if ui.button(format!("{}  批次改名…", ph::PENCIL_SIMPLE)).clicked() {
+                        actions.push((pi, Action::BatchRename));
+                        ui.close_menu();
+                    }
+                    if ui.button(format!("{}  重複檔檢查…", ph::COPY)).clicked() {
+                        if self.dupes.root.is_empty() || !self.dupes.running() {
+                            self.dupes.root = self.current_dir_of(pi).map(|p| p.display().to_string()).unwrap_or_default();
+                        }
+                        self.dupes.open = true;
+                        ui.close_menu();
+                    }
+                    if ui.button(format!("{}  資料夾空間分析…", ph::CHART_PIE)).clicked() {
+                        if !self.space.running() {
+                            self.space.root = self.current_dir_of(pi).map(|p| p.display().to_string()).unwrap_or_default();
+                        }
+                        self.space.open = true;
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    let running = self.index_job.rx.is_some();
+                    if ui.add_enabled(!running && in_dir, egui::Button::new(format!("{}  為目前資料夾建立搜尋索引", ph::LIGHTNING))).clicked() {
+                        if let Some(d) = self.current_dir_of(pi) {
+                            self.index_job.start(&d, ui.ctx());
+                        }
+                        ui.close_menu();
+                    }
+                    if ui.add_enabled(!running && in_dir, egui::Button::new(format!("{}  載入已存的索引", ph::DOWNLOAD_SIMPLE))).clicked() {
+                        if let Some(d) = self.current_dir_of(pi) {
+                            match FileIndex::load(&FileIndex::default_file(&d)) {
+                                Ok(i) => {
+                                    self.status = format!("已載入索引：{} 項", i.len());
+                                    self.index = Some(Arc::new(i));
+                                }
+                                Err(e) => self.status = format!("沒有可用的索引：{}", e),
+                            }
+                        }
+                        ui.close_menu();
+                    }
+                    if running && ui.button("取消建立索引").clicked() {
+                        self.index_job.cancel.store(true, Ordering::Relaxed);
+                        ui.close_menu();
+                    }
+                    if let Some(i) = &self.index {
+                        ui.weak(format!("目前索引：{}（{} 項）", i.root.display(), i.len()));
+                    }
+                });
+                rec(|| "cmd.tools".into(), r.response.rect);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.cmd_button(ui, ph::GEAR, "", format!("設定 ({})", self.s.shortcut_text(Cmd::Settings)), true, self.show_settings, "settings") {
+                        self.show_settings = !self.show_settings;
+                    }
+                    let (p, d, n) = (self.s.show_preview, self.s.dual, self.s.show_nav);
+                    if self.cmd_button(ui, ph::EYE, "", format!("預覽窗格 ({})", self.s.shortcut_text(Cmd::TogglePreview)), true, p, "preview") {
+                        self.s.show_preview = !p;
+                    }
+                    if self.cmd_button(ui, ph::SQUARE_SPLIT_HORIZONTAL, "", format!("單／雙窗格 ({})", self.s.shortcut_text(Cmd::ToggleDual)), true, d, "dual") {
+                        self.s.dual = !d;
+                    }
+                    if self.cmd_button(ui, ph::SIDEBAR, "", format!("導覽窗格 ({})", self.s.shortcut_text(Cmd::ToggleNav)), true, n, "navtoggle") {
+                        self.s.show_nav = !n;
+                    }
+                });
+            });
+        });
+    }
+
+    fn status_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("status").frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(10, 3))).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let pi = self.active;
+                {
+                    let t = self.panes[pi].tab();
+                    if t.loading {
+                        ui.spinner();
+                    }
+                    ui.label(&t.status);
+                    if !t.selected.is_empty() {
+                        let sz: u64 = t.selected.iter().map(|&i| t.entries[i as usize].size).sum();
+                        ui.separator();
+                        ui.label(format!("已選取 {} 項（{}）", t.selected.len(), format_size(sz)));
+                    }
+                }
+                if let Some(b) = &self.busy {
+                    ui.separator();
+                    ui.spinner();
+                    ui.label(b);
+                }
+                if !self.status.is_empty() {
+                    ui.separator();
+                    ui.label(&self.status);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (m, icon, name) in [(ViewMode::Grid, ph::SQUARES_FOUR, "grid"), (ViewMode::List, ph::LIST, "list"), (ViewMode::Details, ph::ROWS, "details")] {
+                        let sel = self.panes[pi].tab().view_mode == m;
+                        let r = ui.add(egui::Button::new(icon).selected(sel).frame(sel).min_size(Vec2::new(26.0, 22.0))).on_hover_text(m.label());
+                        rec(|| format!("status.{}", name), r.rect);
+                        if r.clicked() {
+                            self.panes[pi].tab_mut().view_mode = m;
+                        }
+                    }
+                    ui.separator();
+                    ui.weak(&self.mem_text);
+                    if let Some((p, cut)) = &self.clip {
+                        ui.weak(format!("剪貼簿：{} 項（{}）", p.len(), if *cut { "剪下" } else { "複製" }));
+                    }
+                });
+            });
+        });
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new(format!("{}  設定", ph::GEAR))
+            .id(egui::Id::new("settings_win"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([680.0, 470.0])
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(150.0);
+                        for (p, icon, l) in [
+                            (SettingsPage::Look, ph::PALETTE, "外觀"),
+                            (SettingsPage::Layout, ph::SIDEBAR, "版面"),
+                            (SettingsPage::Columns, ph::ROWS, "欄位"),
+                            (SettingsPage::Behavior, ph::WRENCH, "行為"),
+                            (SettingsPage::Keys, ph::KEYBOARD, "快捷鍵"),
+                            (SettingsPage::About, ph::INFO, "關於"),
+                        ] {
+                            let r = ui.add_sized([150.0, 34.0], egui::Button::new(egui::RichText::new(format!("{}  {}", icon, l)).size(self.s.font_size)).selected(self.settings_page == p).frame(self.settings_page == p));
+                            rec(|| format!("settings.page.{}", l), r.rect);
+                            if r.clicked() {
+                                self.settings_page = p;
+                            }
+                        }
+                    });
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        egui::ScrollArea::vertical().id_salt("settings_scroll").auto_shrink([false, false]).show(ui, |ui| self.settings_page_ui(ui));
+                    });
+                });
+            });
+        if !open {
+            self.show_settings = false;
+            self.capture = None;
+            self.maybe_save(true);
+        }
+    }
+
+    fn settings_page_ui(&mut self, ui: &mut egui::Ui) {
+        let h = |ui: &mut egui::Ui, t: &str| {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(t).strong().size(self.s.font_size + 1.0));
+            ui.add_space(2.0);
+        };
+        match self.settings_page {
+            SettingsPage::Look => {
+                h(ui, "主題");
+                ui.horizontal(|ui| {
+                    for (m, l) in [(ThemeMode::System, "跟隨系統"), (ThemeMode::Light, "淺色"), (ThemeMode::Dark, "深色")] {
+                        let r = ui.selectable_value(&mut self.s.theme, m, l);
+                        rec(|| format!("settings.theme.{}", l), r.rect);
+                    }
+                });
+                h(ui, "強調色");
+                ui.horizontal_wrapped(|ui| {
+                    for (c, name) in theme::ACCENTS {
+                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                        rec(|| format!("settings.accent.{}", name), r);
+                        let col = Color32::from_rgb(c[0], c[1], c[2]);
+                        ui.painter().circle_filled(r.center(), 12.0, col);
+                        if self.s.accent == c {
+                            ui.painter().circle_stroke(r.center(), 14.5, Stroke::new(2.0_f32, ui.visuals().strong_text_color()));
+                        }
+                        if resp.on_hover_text(name).clicked() {
+                            self.s.accent = c;
+                        }
+                    }
+                    ui.label("自訂：");
+                    ui.color_edit_button_srgb(&mut self.s.accent);
+                });
+                h(ui, "文字與縮放");
+                egui::Grid::new("look").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    ui.label("字型大小");
+                    ui.add(egui::Slider::new(&mut self.s.font_size, 11.0..=20.0).step_by(0.5).suffix(" pt"));
+                    ui.end_row();
+                    ui.label("介面縮放");
+                    let mut pct = (self.s.ui_scale * 100.0).round();
+                    if ui.add(egui::Slider::new(&mut pct, 75.0..=175.0).step_by(5.0).suffix(" %")).changed() {
+                        self.s.ui_scale = pct / 100.0;
+                    }
+                    ui.end_row();
+                    ui.label("清單列高");
+                    ui.add(egui::Slider::new(&mut self.s.row_height, 22.0..=40.0).step_by(1.0).suffix(" px"));
+                    ui.end_row();
+                });
+                let r = ui.checkbox(&mut self.s.show_button_text, "工具列按鈕顯示文字");
+                rec(|| "settings.button_text".into(), r.rect);
+            }
+            SettingsPage::Layout => {
+                h(ui, "窗格");
+                let r = ui.checkbox(&mut self.s.dual, "雙窗格（左右並排）");
+                rec(|| "settings.dual".into(), r.rect);
+                ui.checkbox(&mut self.s.show_nav, "顯示左側導覽窗格");
+                ui.checkbox(&mut self.s.show_preview, "顯示右側預覽窗格");
+                ui.weak("提示：窗格邊緣可直接用滑鼠拖曳調整寬度；雙窗格中間的分隔線可拖曳，連點兩下回到一半。");
+                h(ui, "新分頁的預設檢視");
+                ui.horizontal(|ui| {
+                    for m in [ViewMode::Details, ViewMode::List, ViewMode::Grid] {
+                        ui.selectable_value(&mut self.s.default_view, m, m.label());
+                    }
+                });
+                h(ui, "目前窗格的檢視");
+                let pi = self.active;
+                ui.horizontal(|ui| {
+                    for m in [ViewMode::Details, ViewMode::List, ViewMode::Grid] {
+                        let r = ui.selectable_value(&mut self.panes[pi].tab_mut().view_mode, m, m.label());
+                        rec(|| format!("settings.view.{}", m.label()), r.rect);
+                    }
+                });
+            }
+            SettingsPage::Columns => {
+                h(ui, "詳細資料檢視要顯示的欄位");
+                ui.checkbox(&mut self.s.columns.modified, "修改日期");
+                ui.checkbox(&mut self.s.columns.kind, "類型");
+                ui.checkbox(&mut self.s.columns.size, "大小");
+                h(ui, "欄寬");
+                egui::Grid::new("cols").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    ui.label("修改日期");
+                    ui.add(egui::Slider::new(&mut self.s.columns.w_modified, 50.0..=600.0));
+                    ui.end_row();
+                    ui.label("類型");
+                    ui.add(egui::Slider::new(&mut self.s.columns.w_kind, 50.0..=600.0));
+                    ui.end_row();
+                    ui.label("大小");
+                    ui.add(egui::Slider::new(&mut self.s.columns.w_size, 50.0..=600.0));
+                    ui.end_row();
+                    ui.label("所在資料夾（搜尋）");
+                    ui.add(egui::Slider::new(&mut self.s.columns.w_dir, 50.0..=600.0));
+                    ui.end_row();
+                });
+                ui.weak("提示：也可以直接拖曳欄位標題的分隔線改寬度；在標題上按右鍵可快速開關欄位；點標題排序。");
+            }
+            SettingsPage::Behavior => {
+                h(ui, "檔案");
+                ui.checkbox(&mut self.s.show_hidden, "顯示隱藏的項目");
+                let r = ui.checkbox(&mut self.s.auto_refresh, "資料夾內容變更時自動重新整理");
+                rec(|| "settings.auto_refresh".into(), r.rect);
+                ui.weak("刪除一律送到資源回收筒，並會先詢問確認。");
+                h(ui, "拖放");
+                ui.label("拖曳到另一個窗格或資料夾：同一磁碟預設移動、跨磁碟預設複製；按住 Ctrl＝複製、Shift＝移動。");
+            }
+            SettingsPage::Keys => {
+                h(ui, "快捷鍵");
+                ui.weak("點按鈕後按下新的按鍵組合；Esc 取消。");
+                let mut counts: HashMap<String, usize> = HashMap::new();
+                for c in Cmd::ALL {
+                    let t = self.s.shortcut_text(c);
+                    if !t.is_empty() {
+                        *counts.entry(t).or_default() += 1;
+                    }
+                }
+                egui::Grid::new("keys").num_columns(3).striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
+                    for c in Cmd::ALL {
+                        ui.label(c.label());
+                        let t = self.s.shortcut_text(c);
+                        let capturing = self.capture == Some(c);
+                        let txt = if capturing { "請按下按鍵…".to_string() } else if t.is_empty() { "（未設定）".into() } else { t.clone() };
+                        let conflict = !t.is_empty() && counts.get(&t).copied().unwrap_or(0) > 1;
+                        let rt = if conflict { egui::RichText::new(format!("{}  {}", ph::WARNING, txt)).color(Color32::from_rgb(220, 80, 60)) } else { egui::RichText::new(txt) };
+                        let r = ui.add(egui::Button::new(rt).selected(capturing).min_size(Vec2::new(150.0, 26.0)));
+                        rec(|| format!("settings.key.{}", c.id()), r.rect);
+                        if r.clicked() {
+                            self.capture = Some(c);
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.small_button("預設").on_hover_text(c.default_key()).clicked() {
+                                self.s.keys.remove(c.id());
+                            }
+                            if ui.small_button("停用").clicked() {
+                                self.s.keys.insert(c.id().to_string(), String::new());
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+                if ui.button("全部還原預設").clicked() {
+                    self.s.keys.clear();
+                }
+            }
+            SettingsPage::About => {
+                h(ui, "FastFM");
+                ui.label(format!("版本 {}", env!("CARGO_PKG_VERSION")));
+                ui.label("快速、省記憶體的 Windows 檔案管理器（Rust + egui）。");
+                h(ui, "設定檔");
+                let f = Settings::file();
+                ui.label(f.display().to_string());
+                ui.horizontal(|ui| {
+                    if ui.button(format!("{}  開啟設定資料夾", ph::FOLDER_OPEN)).clicked() {
+                        if let Some(d) = f.parent() {
+                            let _ = platform::open_default(d);
+                        }
+                    }
+                    if ui.button(format!("{}  重設所有設定…", ph::ARROW_CLOCKWISE)).clicked() {
+                        self.confirm = Some(Confirm::Reset);
+                    }
+                });
+            }
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
-        // 確認對話框
         if let Some(c) = &self.confirm {
             let (title, body) = match c {
-                Confirm::Trash { paths, .. } => {
+                Confirm::Trash { paths } => {
                     let mut b = format!("確定要把 {} 個項目移到資源回收筒嗎？\n（之後可從資源回收筒還原）\n\n", paths.len());
                     for p in paths.iter().take(8) {
                         b.push_str(&format!("・{}\n", p.display()));
@@ -960,16 +1557,25 @@ impl App {
                     ("移到資源回收筒", b)
                 }
                 Confirm::Rename => ("套用批次改名", "確定要套用預覽中的改名嗎？之後可按「復原上一次」還原。".to_string()),
+                Confirm::Reset => ("重設設定", "要把外觀、版面、欄位、快捷鍵與釘選全部還原成預設值嗎？".to_string()),
             };
             let mut yes = false;
             let mut no = false;
-            egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).order(egui::Order::Foreground).show(ctx, |ui| {
+            // 半透明遮罩，讓對話框更明顯
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("dim")));
+            painter.rect_filled(ctx.screen_rect(), 0.0, Color32::from_black_alpha(60));
+            egui::Window::new(title).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).order(egui::Order::Foreground).show(ctx, |ui| {
                 ui.label(body);
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button("確定 (Enter)").clicked() {
+                    let y = ui.add(egui::Button::new(egui::RichText::new("確定 (Enter)").color(Color32::WHITE)).fill(theme::accent(&self.s)).min_size(Vec2::new(110.0, 30.0)));
+                    rec(|| "confirm.yes".into(), y.rect);
+                    if y.clicked() {
                         yes = true;
                     }
-                    if ui.button("取消 (Esc)").clicked() {
+                    let n = ui.add(egui::Button::new("取消 (Esc)").min_size(Vec2::new(90.0, 30.0)));
+                    rec(|| "confirm.no".into(), n.rect);
+                    if n.clicked() {
                         no = true;
                     }
                 });
@@ -982,201 +1588,45 @@ impl App {
             }
             if yes {
                 match self.confirm.take().unwrap() {
-                    Confirm::Trash { paths, from_dupes } => self.do_trash(paths, from_dupes, ctx),
+                    Confirm::Trash { paths } => self.do_trash(paths, ctx),
                     Confirm::Rename => {
                         let dirs = self.rename_tool.apply();
                         self.status = self.rename_tool.msg.clone();
-                        for p in &mut self.panes {
-                            p.refresh_dirs(&dirs, ctx);
-                        }
+                        self.refresh_dirs(&dirs, ctx);
+                    }
+                    Confirm::Reset => {
+                        let panes = std::mem::take(&mut self.s.panes);
+                        self.s = Settings { panes, ..Settings::default() };
+                        self.status = "已重設為預設值".into();
                     }
                 }
             } else if no {
                 self.confirm = None;
             }
         }
-        // 單一改名
-        if let Some(sr) = &mut self.single_rename {
-            let mut done: Option<bool> = None;
-            egui::Window::new("重新命名").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, -80.0]).order(egui::Order::Foreground).show(ctx, |ui| {
-                let id = egui::Id::new("single_rename");
-                let out = egui::TextEdit::singleline(&mut sr.text).id(id).desired_width(360.0).show(ui);
-                if sr.first {
-                    sr.first = false;
-                    let stem_len = match sr.text.rfind('.') {
-                        Some(i) if i > 0 && !sr.path.is_dir() => sr.text[..i].chars().count(),
-                        _ => sr.text.chars().count(),
-                    };
-                    let mut st = out.state.clone();
-                    st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(stem_len))));
-                    st.store(ui.ctx(), id);
-                    out.response.request_focus();
-                }
-                if out.response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    done = Some(true);
-                }
-                ui.horizontal(|ui| {
-                    if ui.button("確定").clicked() {
-                        done = Some(true);
-                    }
-                    if ui.button("取消").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
-                        done = Some(false);
-                    }
-                });
-            });
-            match done {
-                Some(true) => {
-                    let sr = self.single_rename.take().unwrap();
-                    match fsops::rename_one(&sr.path, sr.text.trim()) {
-                        Ok(np) => {
-                            let dir = np.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-                            for pi in 0..2 {
-                                let t = self.panes[pi].tab();
-                                if t.path == dir {
-                                    t.pending_select = Some(sr.text.trim().to_string());
-                                }
-                                self.panes[pi].refresh_dirs(&[dir.clone()], ctx);
-                            }
-                            self.status = format!("已重新命名為「{}」", sr.text.trim());
-                        }
-                        Err(e) => self.status = format!("重新命名失敗：{}", e),
-                    }
-                }
-                Some(false) => self.single_rename = None,
-                None => {}
-            }
-        }
+    }
+}
+
+impl crate::pane::Tab {
+    pub fn addr_first_set(&mut self) {
+        self.set_addr_first();
+    }
+}
+
+impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.raw_hook(ctx, raw);
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.ui(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.maybe_save(true);
     }
 }
 
 #[cfg(test)]
-mod mouse_tests {
-    //! 手動餵 RawInput（PointerMoved / PointerButton）驗證滑鼠點擊確實能點到按鈕、清單與分頁。
-    use super::*;
-    use egui::{Event, PointerButton, Pos2, RawInput, Rect};
-
-    struct H {
-        ctx: egui::Context,
-        panes: [Pane; 2],
-        split: f32,
-        t: f64,
-        fs: Option<usize>,
-        fa: Option<usize>,
-        actions: Vec<(usize, Action)>,
-    }
-
-    impl H {
-        fn new(dir: &std::path::Path) -> H {
-            let ctx = egui::Context::default();
-            crate::fonts::install(&ctx);
-            let mk = |c: &egui::Context| Pane { tabs: vec![Tab::new(dir.to_path_buf(), c, false)], active: 0 };
-            let mut h = H { panes: [mk(&ctx), mk(&ctx)], ctx, split: 0.5, t: 0.0, fs: None, fa: None, actions: vec![] };
-            for _ in 0..200 {
-                h.frame(vec![]);
-                if h.panes.iter().all(|p| !p.tabs[0].loading) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            h.frame(vec![]);
-            h
-        }
-        fn frame(&mut self, events: Vec<Event>) {
-            self.t += 0.05;
-            let raw = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 600.0))),
-                time: Some(self.t),
-                events,
-                ..Default::default()
-            };
-            let (panes, split, fs, fa, actions) = (&mut self.panes, &mut self.split, &mut self.fs, &mut self.fa, &mut self.actions);
-            let _ = self.ctx.run(raw, |ctx| {
-                for p in panes.iter_mut() {
-                    for t in &mut p.tabs {
-                        t.poll();
-                    }
-                }
-                egui::CentralPanel::default().show(ctx, |ui| layout_panes(ui, panes, split, 0, true, fs, fa, &None, false, actions));
-            });
-            // 和 App::update 一樣處理動作（至少 Activate）
-            self.actions.clear();
-        }
-        fn click(&mut self, x: f32, y: f32) {
-            let pos = Pos2::new(x, y);
-            let m = egui::Modifiers::NONE;
-            self.frame(vec![Event::PointerMoved(pos)]);
-            self.frame(vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: m }]);
-            self.frame(vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: m }]);
-            self.frame(vec![]);
-        }
-    }
-
-    fn data() -> tempfile::TempDir {
-        let d = tempfile::tempdir().unwrap();
-        for n in ["a.txt", "b.txt", "c.txt", "d.txt"] {
-            std::fs::write(d.path().join(n), "x").unwrap();
-        }
-        d
-    }
-
-    #[test]
-    fn click_selects_rows_in_both_panes() {
-        let d = data();
-        let mut h = H::new(d.path());
-        assert_eq!(h.panes[0].tabs[0].view.len(), 4);
-        for pi in 0..2 {
-            let cx = if pi == 0 { 150.0 } else { 650.0 };
-            let mut hit = false;
-            for y in (60..400).step_by(4) {
-                h.click(cx, y as f32);
-                if h.panes[pi].tabs[0].cursor.is_some() {
-                    hit = true;
-                    break;
-                }
-            }
-            assert!(hit, "窗格 {} 的清單點擊完全沒有選到任何項目", pi);
-            assert_eq!(h.panes[pi].tabs[0].selected.len(), 1);
-        }
-    }
-
-    #[test]
-    fn click_plus_button_adds_tab_in_both_panes() {
-        let d = data();
-        let mut h = H::new(d.path());
-        for pi in 0..2 {
-            let (x0, x1) = if pi == 0 { (0, 480) } else { (500, 1000) };
-            let mut hit = false;
-            'o: for y in (2..40).step_by(3) {
-                for x in (x0..x1).step_by(5) {
-                    h.click(x as f32, y as f32);
-                    if h.panes[pi].tabs.len() == 2 {
-                        hit = true;
-                        break 'o;
-                    }
-                }
-            }
-            assert!(hit, "窗格 {} 的「＋」分頁按鈕點不到", pi);
-        }
-    }
-
-    #[test]
-    fn click_sort_header_toggles_in_both_panes() {
-        let d = data();
-        let mut h = H::new(d.path());
-        for pi in 0..2 {
-            let (x0, x1) = if pi == 0 { (0, 480) } else { (500, 1000) };
-            let before = h.panes[pi].tabs[0].desc;
-            let mut hit = false;
-            'o: for y in (40..110).step_by(3) {
-                for x in (x0..x1).step_by(20) {
-                    h.click(x as f32, y as f32);
-                    if h.panes[pi].tabs[0].desc != before {
-                        hit = true;
-                        break 'o;
-                    }
-                }
-            }
-            assert!(hit, "窗格 {} 的排序標題點不到", pi);
-        }
-    }
-}
+#[path = "mouse_tests.rs"]
+mod mouse_tests;

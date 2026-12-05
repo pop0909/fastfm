@@ -1,9 +1,14 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod app;
 mod fonts;
+mod nav;
 mod pane;
 mod platform;
 mod preview;
+mod settings;
+mod testhook;
+mod theme;
+mod thumbs;
 mod tools;
 
 use eframe::egui;
@@ -63,7 +68,8 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 760.0])
             .with_min_inner_size([640.0, 400.0])
-            .with_title("FastFM 檔案管理器"),
+            .with_title("FastFM 檔案管理器")
+            .with_drag_and_drop(true),
         renderer: eframe::Renderer::Glow,
         vsync: true,
         multisampling: 0,
@@ -77,7 +83,6 @@ fn main() -> eframe::Result<()> {
         "FastFM",
         opts,
         Box::new(move |cc| {
-            fonts::install(&cc.egui_ctx);
             Ok(Box::new(app::App::new(cc, args)))
         }),
     )

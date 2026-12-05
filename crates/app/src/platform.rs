@@ -183,6 +183,181 @@ mod imp {
     pub fn ctrl_v_down() -> bool {
         unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 && (GetAsyncKeyState(0x56) as u16 & 0x8000) != 0 }
     }
+
+    // ── 視窗外觀、Shell 右鍵選單、拖曳到外部、已知資料夾 ──
+    use windows::core::{implement, PCSTR, HRESULT};
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+    use windows::Win32::System::Com::{IDataObject, CoTaskMemFree};
+    use windows::Win32::System::Ole::{DoDragDrop, IDropSource, IDropSource_Impl, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_LINK};
+    use windows::Win32::System::SystemServices::{MODIFIERKEYS_FLAGS, MK_LBUTTON};
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, GetCursorPos, TrackPopupMenuEx, TPM_RETURNCMD, TPM_RIGHTBUTTON};
+
+    fn hwnd() -> HWND {
+        HWND(super::HWND_VAL.load(std::sync::atomic::Ordering::Relaxed) as *mut c_void)
+    }
+
+    /// 深色標題列與 Win11 圓角／Mica 背板（失敗就忽略，舊版 Windows 不支援）
+    pub fn style_window(dark: bool) {
+        let h = hwnd();
+        if h.0.is_null() {
+            return;
+        }
+        unsafe {
+            let v: i32 = dark as i32;
+            let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(20), &v as *const _ as *const c_void, 4);
+            // 33 = DWMWA_WINDOW_CORNER_PREFERENCE, 2 = 圓角
+            let round: i32 = 2;
+            let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(33), &round as *const _ as *const c_void, 4);
+        }
+    }
+
+    unsafe fn item_array(paths: &[PathBuf]) -> Option<(IShellItemArray, Vec<*mut ITEMIDLIST>)> {
+        let mut pidls: Vec<*mut ITEMIDLIST> = Vec::new();
+        for p in paths {
+            let w = wide(p);
+            let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+            if SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None).is_ok() && !pidl.is_null() {
+                pidls.push(pidl);
+            }
+        }
+        if pidls.is_empty() {
+            return None;
+        }
+        let consts: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| *p as *const _).collect();
+        match SHCreateShellItemArrayFromIDLists(&consts) {
+            Ok(a) => Some((a, pidls)),
+            Err(_) => {
+                for p in pidls {
+                    CoTaskMemFree(Some(p as *const c_void));
+                }
+                None
+            }
+        }
+    }
+    unsafe fn free_pidls(v: Vec<*mut ITEMIDLIST>) {
+        for p in v {
+            CoTaskMemFree(Some(p as *const c_void));
+        }
+    }
+
+    unsafe fn invoke(cm: &IContextMenu, verb_id: Option<u32>, verb: Option<&[u8]>) -> Result<(), String> {
+        let mut ici = CMINVOKECOMMANDINFOEX::default();
+        ici.cbSize = std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32;
+        ici.hwnd = hwnd();
+        ici.nShow = SW_SHOWNORMAL.0;
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        ici.ptInvoke = pt;
+        ici.fMask = CMIC_MASK_PTINVOKE;
+        if let Some(id) = verb_id {
+            ici.lpVerb = PCSTR(id as usize as *const u8);
+            ici.lpVerbW = PCWSTR(id as usize as *const u16);
+            ici.fMask |= 0x4000; // CMIC_MASK_UNICODE
+        } else if let Some(v) = verb {
+            ici.lpVerb = PCSTR(v.as_ptr());
+        }
+        cm.InvokeCommand(&ici as *const _ as *const CMINVOKECOMMANDINFO).map_err(|e| e.to_string())
+    }
+
+    /// Windows 原生右鍵選單（在游標位置彈出）
+    pub fn shell_menu(paths: &[PathBuf]) -> Result<(), String> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let (arr, pidls) = item_array(paths).ok_or("無法取得項目")?;
+            let r = (|| -> Result<(), String> {
+                let cm: IContextMenu = arr.BindToHandler(None, &BHID_SFUIObject).map_err(|e| e.to_string())?;
+                let menu = CreatePopupMenu().map_err(|e| e.to_string())?;
+                cm.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL).map_err(|e| e.to_string())?;
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, pt.x, pt.y, hwnd(), None);
+                let res = if cmd.0 > 0 { invoke(&cm, Some(cmd.0 as u32 - 1), None) } else { Ok(()) };
+                let _ = DestroyMenu(menu);
+                res
+            })();
+            free_pidls(pidls);
+            r
+        }
+    }
+
+    /// 以 Shell 動詞執行（例如 "properties"）
+    pub fn shell_verb(paths: &[PathBuf], verb: &str) -> Result<(), String> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let (arr, pidls) = item_array(paths).ok_or("無法取得項目")?;
+            let r = (|| -> Result<(), String> {
+                let cm: IContextMenu = arr.BindToHandler(None, &BHID_SFUIObject).map_err(|e| e.to_string())?;
+                let menu = CreatePopupMenu().map_err(|e| e.to_string())?;
+                let _ = cm.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL);
+                let mut v = verb.as_bytes().to_vec();
+                v.push(0);
+                let res = invoke(&cm, None, Some(&v));
+                let _ = DestroyMenu(menu);
+                res
+            })();
+            free_pidls(pidls);
+            r
+        }
+    }
+
+    pub fn open_with(p: &Path) -> Result<(), String> {
+        let w = wide(p);
+        let info = OPENASINFO { pcszFile: PCWSTR(w.as_ptr()), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC };
+        unsafe { SHOpenWithDialog(hwnd(), &info).map_err(|e| e.to_string()) }
+    }
+
+    #[implement(IDropSource)]
+    struct DropSource;
+    #[allow(non_snake_case)]
+    impl IDropSource_Impl for DropSource_Impl {
+        fn QueryContinueDrag(&self, esc: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
+            if esc.as_bool() {
+                HRESULT(0x0004_0101) // DRAGDROP_S_CANCEL
+            } else if keys.0 & MK_LBUTTON.0 == 0 {
+                HRESULT(0x0004_0100) // DRAGDROP_S_DROP
+            } else {
+                HRESULT(0)
+            }
+        }
+        fn GiveFeedback(&self, _e: DROPEFFECT) -> HRESULT {
+            HRESULT(0x0004_0102) // DRAGDROP_S_USEDEFAULTCURSORS
+        }
+    }
+
+    /// 把檔案拖到 FastFM 以外（檔案總管、桌面、其他程式）。會阻塞到放開滑鼠。
+    pub fn drag_out(paths: &[PathBuf]) -> Option<u32> {
+        unsafe {
+            let (arr, pidls) = item_array(paths)?;
+            let r = (|| {
+                let data: IDataObject = arr.BindToHandler(None, &BHID_DataObject).ok()?;
+                let src: IDropSource = DropSource.into();
+                let mut eff = DROPEFFECT(0);
+                let _ = DoDragDrop(&data, &src, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &mut eff);
+                Some(eff.0)
+            })();
+            free_pidls(pidls);
+            r
+        }
+    }
+
+    pub fn known_folder(name: &str) -> Option<PathBuf> {
+        let id = match name {
+            "desktop" => &FOLDERID_Desktop,
+            "downloads" => &FOLDERID_Downloads,
+            "documents" => &FOLDERID_Documents,
+            "pictures" => &FOLDERID_Pictures,
+            "videos" => &FOLDERID_Videos,
+            "music" => &FOLDERID_Music,
+            _ => return None,
+        };
+        unsafe {
+            let p = SHGetKnownFolderPath(id, KNOWN_FOLDER_FLAG(0), None).ok()?;
+            let s = p.to_string().ok();
+            CoTaskMemFree(Some(p.0 as *const c_void));
+            s.map(PathBuf::from)
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -209,6 +384,32 @@ mod imp {
     }
     pub fn ctrl_v_down() -> bool {
         false
+    }
+    pub fn style_window(_dark: bool) {}
+    pub fn shell_menu(_p: &[PathBuf]) -> Result<(), String> {
+        Err("只支援 Windows".into())
+    }
+    pub fn shell_verb(_p: &[PathBuf], _v: &str) -> Result<(), String> {
+        Err("只支援 Windows".into())
+    }
+    pub fn open_with(_p: &Path) -> Result<(), String> {
+        Err("只支援 Windows".into())
+    }
+    pub fn drag_out(_p: &[PathBuf]) -> Option<u32> {
+        None
+    }
+    pub fn known_folder(name: &str) -> Option<PathBuf> {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        let sub = match name {
+            "desktop" => "Desktop",
+            "downloads" => "Downloads",
+            "documents" => "Documents",
+            "pictures" => "Pictures",
+            "videos" => "Videos",
+            "music" => "Music",
+            _ => return None,
+        };
+        Some(home.join(sub))
     }
     pub fn memory() -> Option<(u64, u64)> {
         let s = std::fs::read_to_string("/proc/self/status").ok()?;
@@ -242,6 +443,28 @@ pub fn get_clipboard_files() -> Option<(Vec<PathBuf>, bool)> {
 }
 pub fn ctrl_v_down() -> bool {
     imp::ctrl_v_down()
+}
+/// 主視窗 HWND（Windows）；0＝未知
+#[allow(dead_code)]
+pub static HWND_VAL: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+pub fn style_window(dark: bool) {
+    imp::style_window(dark)
+}
+pub fn shell_menu(p: &[PathBuf]) -> Result<(), String> {
+    imp::shell_menu(p)
+}
+pub fn shell_verb(p: &[PathBuf], verb: &str) -> Result<(), String> {
+    imp::shell_verb(p, verb)
+}
+pub fn open_with(p: &Path) -> Result<(), String> {
+    imp::open_with(p)
+}
+pub fn drag_out(p: &[PathBuf]) -> Option<u32> {
+    imp::drag_out(p)
+}
+/// desktop/downloads/documents/pictures/videos/music
+pub fn known_folder(name: &str) -> Option<PathBuf> {
+    imp::known_folder(name)
 }
 
 /// 「本機」虛擬路徑（列出磁碟）

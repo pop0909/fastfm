@@ -1,17 +1,20 @@
-//! 窗格與分頁：背景列舉、虛擬化清單（只畫看得到的列）、搜尋結果串流。
+//! 窗格與分頁：背景列舉、虛擬化（詳細資料／清單／大圖示）、框選、拖放、行內改名、麵包屑網址列。
 use crate::platform;
-use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, Rect, Sense, Ui, Vec2};
+use crate::settings::{Settings, ViewMode};
+use crate::testhook::rec;
+use crate::theme;
+use crate::thumbs::{wants_thumb, Thumbs};
+use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use egui_phosphor::regular as ph;
 use fastfm_core::index::FileIndex;
 use fastfm_core::listing::{list_dir_stream, sorted_indices, Entry, ListMsg, SortKey};
 use fastfm_core::search::{search_stream, Matcher, SearchQuery, SearchStats};
 use fastfm_core::util::{format_size, format_time};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
-
-pub const ROW_H: f32 = 22.0;
 
 pub enum Msg {
     List(ListMsg),
@@ -25,20 +28,43 @@ pub enum Mode {
     Search,
 }
 
+/// 拖曳中的檔案
+pub struct DragPayload {
+    pub paths: Vec<PathBuf>,
+}
+
 /// 窗格回報給 App 的動作
 pub enum Action {
     Activate,
     OpenFile(PathBuf),
+    OpenWith(PathBuf),
+    OpenInNewTab(PathBuf),
+    OpenInOtherPane(PathBuf),
     Copy,
     Cut,
     Paste,
     Trash,
     Rename,
+    RenameCommit(PathBuf, String),
     BatchRename,
     NewFolder,
     CopyPath,
     Reveal(PathBuf),
-    OpenInOtherPane(PathBuf),
+    Properties,
+    ShellMenu,
+    Pin(PathBuf),
+    Drop { paths: Vec<PathBuf>, dest: PathBuf, mov: bool },
+}
+
+struct Restore {
+    selected: HashSet<String>,
+    cursor: Option<String>,
+    scroll: f32,
+}
+
+struct BoxSel {
+    start: Pos2, // 內容座標
+    base: HashSet<u32>,
 }
 
 pub struct Tab {
@@ -60,6 +86,8 @@ pub struct Tab {
     rx: Option<mpsc::Receiver<Msg>>,
     cancel: Arc<AtomicBool>,
     pub addr: String,
+    pub editing_addr: bool,
+    addr_first: bool,
     pub status: String,
     pub search_text: String,
     pub search_regex: bool,
@@ -68,15 +96,25 @@ pub struct Tab {
     pub search_root: PathBuf,
     t0: Instant,
     pub pending_select: Option<String>,
+    restore: Option<Restore>,
     scroll_set: Option<f32>,
     scroll_offset: f32,
     view_h: f32,
+    viewport: Rect,
+    pub per_line: usize,
+    last_line_h: f32,
     pub last_list_ms: Option<(usize, f64, f64)>,
     pub error: Option<String>,
+    pub view_mode: ViewMode,
+    pub renaming: Option<(u32, String, bool)>,
+    box_sel: Option<BoxSel>,
+    pub pending_rename: bool,
+    pub last_auto: Instant,
+    last_click: Option<usize>,
 }
 
 impl Tab {
-    pub fn new(path: PathBuf, ctx: &egui::Context, show_hidden: bool) -> Tab {
+    pub fn new(path: PathBuf, ctx: &egui::Context, show_hidden: bool, view_mode: ViewMode) -> Tab {
         let mut t = Tab {
             addr: path.display().to_string(),
             path,
@@ -96,6 +134,8 @@ impl Tab {
             loading: false,
             rx: None,
             cancel: Arc::new(AtomicBool::new(false)),
+            editing_addr: false,
+            addr_first: false,
             status: String::new(),
             search_text: String::new(),
             search_regex: false,
@@ -104,11 +144,21 @@ impl Tab {
             search_root: PathBuf::new(),
             t0: Instant::now(),
             pending_select: None,
+            restore: None,
             scroll_set: None,
             scroll_offset: 0.0,
             view_h: 400.0,
+            viewport: Rect::NOTHING,
+            per_line: 1,
+            last_line_h: 28.0,
             last_list_ms: None,
             error: None,
+            view_mode,
+            renaming: None,
+            box_sel: None,
+            pending_rename: false,
+            last_auto: Instant::now(),
+            last_click: None,
         };
         t.load(ctx);
         t
@@ -116,7 +166,7 @@ impl Tab {
 
     pub fn title(&self) -> String {
         if self.mode == Mode::Search {
-            return format!("🔍 {}", self.search_text);
+            return format!("搜尋：{}", self.search_text);
         }
         if platform::is_root_view(&self.path) {
             return "本機".into();
@@ -127,7 +177,13 @@ impl Tab {
         }
     }
 
+    pub fn set_addr_first(&mut self) {
+        self.addr_first = true;
+    }
+
     pub fn navigate(&mut self, p: PathBuf, ctx: &egui::Context) {
+        self.filter.clear();
+        self.search_text.clear();
         if p != self.path || self.mode == Mode::Search {
             self.back.push(self.path.clone());
             self.fwd.clear();
@@ -138,6 +194,7 @@ impl Tab {
     }
     pub fn go_back(&mut self, ctx: &egui::Context) {
         if let Some(p) = self.back.pop() {
+            self.filter.clear();
             let cur = std::mem::replace(&mut self.path, p);
             self.pending_select = cur.file_name().map(|n| n.to_string_lossy().into_owned());
             self.fwd.push(cur);
@@ -147,6 +204,7 @@ impl Tab {
     }
     pub fn go_fwd(&mut self, ctx: &egui::Context) {
         if let Some(p) = self.fwd.pop() {
+            self.filter.clear();
             let cur = std::mem::replace(&mut self.path, p);
             self.back.push(cur);
             self.mode = Mode::Dir;
@@ -171,12 +229,24 @@ impl Tab {
 
     pub fn reload(&mut self, ctx: &egui::Context) {
         if self.mode == Mode::Dir {
-            // 重新整理時保留游標所在項目
             if self.pending_select.is_none() {
                 self.pending_select = self.cursor_entry().map(|e| e.name().into_owned());
             }
             self.load(ctx);
         }
+    }
+
+    /// 自動重新整理用：保留選取、游標與捲動位置
+    pub fn reload_soft(&mut self, ctx: &egui::Context) {
+        if self.mode != Mode::Dir || self.loading || self.renaming.is_some() {
+            return;
+        }
+        let selected = self.selected.iter().map(|&i| self.entries[i as usize].name().into_owned()).collect();
+        let cursor = self.cursor_entry().map(|e| e.name().into_owned());
+        let scroll = self.scroll_offset;
+        self.load(ctx);
+        self.restore = Some(Restore { selected, cursor, scroll });
+        self.scroll_set = None;
     }
 
     fn reset(&mut self) {
@@ -189,12 +259,16 @@ impl Tab {
         self.anchor = None;
         self.scroll_set = Some(0.0);
         self.error = None;
+        self.restore = None;
+        self.renaming = None;
+        self.box_sel = None;
         self.t0 = Instant::now();
     }
 
     pub fn load(&mut self, ctx: &egui::Context) {
         self.reset();
         self.addr = self.path.display().to_string();
+        self.editing_addr = false;
         if platform::is_root_view(&self.path) {
             self.entries = platform::drives()
                 .into_iter()
@@ -240,6 +314,7 @@ impl Tab {
             self.fwd.clear();
         }
         self.reset();
+        self.filter.clear();
         self.mode = Mode::Search;
         self.search_root = root.clone();
         self.loading = true;
@@ -253,8 +328,7 @@ impl Tab {
             if let Some(idx) = idx {
                 let t0 = Instant::now();
                 let m = Matcher::new(&q).unwrap();
-                let hits = idx.search(&m, 200_000);
-                let hits: Vec<PathBuf> = hits.into_iter().filter(|p| p.starts_with(&root)).collect();
+                let hits: Vec<PathBuf> = idx.search(&m, 200_000).into_iter().filter(|p| p.starts_with(&root)).collect();
                 use rayon::prelude::*;
                 let ents: Vec<Entry> = hits.into_par_iter().filter_map(Entry::from_path).collect();
                 let n = ents.len() as u64;
@@ -273,7 +347,6 @@ impl Tab {
         });
     }
 
-    /// 處理背景訊息，回傳是否有變化。
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
         if let Some(rx) = self.rx.take() {
@@ -284,11 +357,11 @@ impl Tab {
                     Msg::List(ListMsg::Batch(b)) | Msg::Found(b) => {
                         self.entries.extend(b);
                         self.view_dirty = true;
-                        if self.mode == Mode::Search {
-                            self.status = format!("搜尋中… 已找到 {} 項", self.entries.len());
+                        self.status = if self.mode == Mode::Search {
+                            format!("搜尋中… 已找到 {} 項", self.entries.len())
                         } else {
-                            self.status = format!("讀取中… {} 項", self.entries.len());
-                        }
+                            format!("讀取中… {} 項", self.entries.len())
+                        };
                     }
                     Msg::List(ListMsg::Done { elapsed, errors }) => {
                         done = true;
@@ -299,11 +372,9 @@ impl Tab {
                         let total = self.t0.elapsed().as_secs_f64() * 1000.0;
                         self.last_list_ms = Some((self.entries.len(), elapsed.as_secs_f64() * 1000.0, total));
                         self.status = format!(
-                            "{} 項（列舉 {:.0} ms，含排序共 {:.0} ms）{}",
+                            "{} 個項目{}",
                             self.entries.len(),
-                            elapsed.as_secs_f64() * 1000.0,
-                            total,
-                            if errors > 0 { format!("，{} 項無法讀取", errors) } else { String::new() }
+                            if errors > 0 { format!("（{} 項無法讀取）", errors) } else { String::new() }
                         );
                         crate::log(&format!(
                             "list {} entries={} enum_ms={:.1} sort_ms={:.1} total_ms={:.1}",
@@ -326,12 +397,7 @@ impl Tab {
                         self.rebuild_view();
                         match r {
                             Ok(s) => {
-                                self.status = format!(
-                                    "找到 {} 項（掃描 {} 項，{:.0} ms）",
-                                    s.matched,
-                                    s.scanned,
-                                    s.elapsed.as_secs_f64() * 1000.0
-                                );
+                                self.status = format!("找到 {} 項（掃描 {} 項，{:.0} ms）", s.matched, s.scanned, s.elapsed.as_secs_f64() * 1000.0);
                                 crate::log(&format!(
                                     "search '{}' root={} matched={} scanned={} ms={:.1}",
                                     self.search_text,
@@ -350,12 +416,15 @@ impl Tab {
                 self.rx = Some(rx);
             }
         }
-        // 讀取中最多每 150ms 重新排序一次；完成時立即排序
         if self.view_dirty && (!self.loading || self.last_sort.elapsed() > Duration::from_millis(150)) {
             self.rebuild_view();
             changed = true;
         }
         changed
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.view_dirty = true;
     }
 
     pub fn rebuild_view(&mut self) {
@@ -365,9 +434,25 @@ impl Tab {
         self.last_sort = Instant::now();
         self.cursor = cur.and_then(|ci| self.view.iter().position(|&v| v == ci));
         if !self.loading {
+            if let Some(r) = self.restore.take() {
+                for (pos, &i) in self.view.iter().enumerate() {
+                    let n = self.entries[i as usize].name();
+                    if r.selected.contains(n.as_ref()) {
+                        self.selected.insert(i);
+                    }
+                    if r.cursor.as_deref() == Some(n.as_ref()) {
+                        self.cursor = Some(pos);
+                        self.anchor = Some(pos);
+                    }
+                }
+                self.scroll_set = Some(r.scroll);
+            }
             if let Some(name) = self.pending_select.take() {
                 if let Some(pos) = self.view.iter().position(|&i| self.entries[i as usize].name() == name.as_str()) {
                     self.set_cursor(pos, false, false);
+                    if std::mem::take(&mut self.pending_rename) {
+                        self.start_rename();
+                    }
                 }
             }
         }
@@ -377,16 +462,25 @@ impl Tab {
         self.cursor.and_then(|c| self.view.get(c)).map(|&i| &self.entries[i as usize])
     }
 
-    /// 選取的路徑；沒有選取時用游標所在項目。
     pub fn selected_paths(&self) -> Vec<PathBuf> {
         if self.selected.is_empty() {
             return self.cursor_entry().map(|e| vec![e.path.to_path_buf()]).unwrap_or_default();
         }
-        // 依顯示順序
         self.view.iter().filter(|i| self.selected.contains(i)).map(|&i| self.entries[i as usize].path.to_path_buf()).collect()
     }
 
-    fn set_cursor(&mut self, pos: usize, ctrl: bool, shift: bool) {
+    pub fn has_selection(&self) -> bool {
+        !self.selected.is_empty()
+    }
+
+    fn line_h(&self, s: &Settings) -> f32 {
+        match self.view_mode {
+            ViewMode::Grid => s.row_height + 96.0,
+            _ => s.row_height,
+        }
+    }
+
+    pub fn set_cursor(&mut self, pos: usize, ctrl: bool, shift: bool) {
         if self.view.is_empty() {
             return;
         }
@@ -411,12 +505,17 @@ impl Tab {
             self.anchor = Some(pos);
         }
         self.cursor = Some(pos);
-        // 捲動讓游標可見
-        let y = pos as f32 * ROW_H;
+        self.ensure_visible(pos);
+    }
+
+    fn ensure_visible(&mut self, pos: usize) {
+        let lh = self.last_line_h;
+        let line = pos / self.per_line.max(1);
+        let y = line as f32 * lh;
         if y < self.scroll_offset {
             self.scroll_set = Some(y);
-        } else if y + ROW_H > self.scroll_offset + self.view_h {
-            self.scroll_set = Some(y + ROW_H - self.view_h);
+        } else if y + lh > self.scroll_offset + self.view_h {
+            self.scroll_set = Some(y + lh - self.view_h);
         }
     }
 
@@ -424,10 +523,19 @@ impl Tab {
         self.selected = self.view.iter().copied().collect();
     }
 
-    /// 鍵盤導覽（只在作用中窗格、沒有文字框取得焦點時呼叫）
+    pub fn start_rename(&mut self) {
+        if let Some(c) = self.cursor {
+            let id = self.view[c];
+            let name = self.entries[id as usize].name().into_owned();
+            self.renaming = Some((id, name, true));
+        }
+    }
+
+    /// 方向鍵等清單導覽（沒有文字框焦點時）
     pub fn handle_nav_keys(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         let n = self.view.len();
-        let page = ((self.view_h / ROW_H) as usize).max(1);
+        let per = self.per_line.max(1);
+        let page = (((self.view_h / self.last_line_h.max(1.0)) as usize).max(1)) * per;
         let (mods, keys) = ctx.input(|i| {
             let ks: Vec<Key> = i
                 .events
@@ -442,15 +550,19 @@ impl Tab {
         for k in keys {
             let cur = self.cursor;
             let shift = mods.shift;
-            let ctrl = mods.command;
+            if mods.alt {
+                continue;
+            }
             match k {
-                Key::ArrowDown if n > 0 && !mods.alt => self.set_cursor(cur.map(|c| c + 1).unwrap_or(0), false, shift),
-                Key::ArrowUp if n > 0 && !mods.alt => self.set_cursor(cur.map(|c| c.saturating_sub(1)).unwrap_or(0), false, shift),
+                Key::ArrowDown if n > 0 => self.set_cursor(cur.map(|c| (c + per).min(n - 1)).unwrap_or(0), false, shift),
+                Key::ArrowUp if n > 0 => self.set_cursor(cur.map(|c| c.saturating_sub(per)).unwrap_or(0), false, shift),
+                Key::ArrowRight if n > 0 && per > 1 => self.set_cursor(cur.map(|c| c + 1).unwrap_or(0), false, shift),
+                Key::ArrowLeft if n > 0 && per > 1 => self.set_cursor(cur.map(|c| c.saturating_sub(1)).unwrap_or(0), false, shift),
                 Key::PageDown if n > 0 => self.set_cursor(cur.map(|c| c + page).unwrap_or(0), false, shift),
                 Key::PageUp if n > 0 => self.set_cursor(cur.map(|c| c.saturating_sub(page)).unwrap_or(0), false, shift),
                 Key::Home if n > 0 => self.set_cursor(0, false, shift),
                 Key::End if n > 0 => self.set_cursor(n - 1, false, shift),
-                Key::Space if ctrl && cur.is_some() => self.set_cursor(cur.unwrap(), true, false),
+                Key::Space if mods.command && cur.is_some() => self.set_cursor(cur.unwrap(), true, false),
                 Key::Enter => {
                     if let Some(e) = self.cursor_entry() {
                         let (p, d) = (e.path.to_path_buf(), e.is_dir);
@@ -461,12 +573,6 @@ impl Tab {
                         }
                     }
                 }
-                Key::Backspace => self.go_up(ctx),
-                Key::ArrowLeft if mods.alt => self.go_back(ctx),
-                Key::ArrowRight if mods.alt => self.go_fwd(ctx),
-                Key::ArrowUp if mods.alt => self.go_up(ctx),
-                Key::A if ctrl => self.select_all(),
-                Key::F5 => self.reload(ctx),
                 Key::Escape => {
                     if self.loading {
                         self.cancel.store(true, Ordering::Relaxed);
@@ -481,27 +587,171 @@ impl Tab {
             }
         }
     }
+}
 
-    /// 清單本體（虛擬化）
-    pub fn list_ui(&mut self, ui: &mut Ui, pane_id: usize, actions: &mut Vec<Action>) {
+
+/// 兩個路徑是否在同一磁碟（決定預設拖放是移動還是複製）
+pub fn same_volume(a: &Path, b: &Path) -> bool {
+    let ca = a.components().next();
+    let cb = b.components().next();
+    match (ca, cb) {
+        (Some(x), Some(y)) => x.as_os_str().to_ascii_lowercase() == y.as_os_str().to_ascii_lowercase(),
+        _ => false,
+    }
+}
+
+/// 依修飾鍵決定拖放：Ctrl＝複製、Shift＝移動、否則同磁碟移動／跨磁碟複製
+pub fn drop_is_move(ctx: &egui::Context, src: &[PathBuf], dest: &Path) -> bool {
+    let m = ctx.input(|i| i.modifiers);
+    if m.command || m.ctrl {
+        false
+    } else if m.shift {
+        true
+    } else {
+        src.first().map(|s| same_volume(s, dest)).unwrap_or(false)
+    }
+}
+
+fn drag_valid(paths: &[PathBuf], dest: &Path) -> bool {
+    !paths.is_empty() && paths.iter().all(|p| p.parent() != Some(dest) && !dest.starts_with(p))
+}
+
+pub struct ItemInfo {
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub multi: bool,
+}
+
+/// 項目右鍵選單（也給導覽窗格／預覽使用）
+pub fn item_menu(ui: &mut Ui, info: &ItemInfo, s: &Settings, actions: &mut Vec<Action>) {
+    use crate::settings::Cmd;
+    let mut item = |ui: &mut Ui, icon: &str, text: &str, sc: Option<Cmd>, a: Action| {
+        let mut b = egui::Button::new(format!("{}  {}", icon, text));
+        if let Some(c) = sc {
+            b = b.shortcut_text(s.shortcut_text(c));
+        }
+        let r = ui.add(b);
+        rec(|| format!("menu.{}", text), r.rect);
+        if r.clicked() {
+            actions.push(a);
+            ui.close_menu();
+        }
+    };
+    if info.is_dir {
+        item(ui, ph::FOLDER_OPEN, "開啟", None, Action::OpenFile(info.path.clone()));
+        item(ui, ph::PLUS, "在新分頁開啟", None, Action::OpenInNewTab(info.path.clone()));
+        item(ui, ph::SQUARE_SPLIT_HORIZONTAL, "在另一側窗格開啟", None, Action::OpenInOtherPane(info.path.clone()));
+    } else {
+        item(ui, ph::ARROW_SQUARE_OUT, "開啟", None, Action::OpenFile(info.path.clone()));
+        item(ui, ph::APP_WINDOW, "開啟檔案…", None, Action::OpenWith(info.path.clone()));
+    }
+    ui.separator();
+    item(ui, ph::SCISSORS, "剪下", Some(Cmd::Cut), Action::Cut);
+    item(ui, ph::COPY, "複製", Some(Cmd::Copy), Action::Copy);
+    item(ui, ph::CLIPBOARD, "貼上", Some(Cmd::Paste), Action::Paste);
+    ui.separator();
+    if info.multi {
+        item(ui, ph::PENCIL_SIMPLE, "批次重新命名…", None, Action::BatchRename);
+    } else {
+        item(ui, ph::PENCIL_SIMPLE, "重新命名", Some(Cmd::Rename), Action::Rename);
+    }
+    item(ui, ph::TRASH, "刪除（資源回收筒）", Some(Cmd::Delete), Action::Trash);
+    ui.separator();
+    item(ui, ph::LINK, "複製路徑", None, Action::CopyPath);
+    if info.is_dir {
+        let pinned = s.pinned.contains(&info.path);
+        item(ui, if pinned { ph::PUSH_PIN_SLASH } else { ph::PUSH_PIN }, if pinned { "從快速存取取消釘選" } else { "釘選到快速存取" }, None, Action::Pin(info.path.clone()));
+    }
+    item(ui, ph::FOLDER_SIMPLE, "在檔案總管中顯示", None, Action::Reveal(info.path.clone()));
+    item(ui, ph::INFO, "內容", None, Action::Properties);
+    ui.separator();
+    item(ui, ph::DOTS_THREE, "顯示更多選項", None, Action::ShellMenu);
+}
+
+enum Ev {
+    Click(usize),
+    Double(usize),
+    Secondary(usize),
+    DragStart(usize),
+    BoxStart(Pos2),
+}
+
+pub struct ListCtx<'a> {
+    pub pane_id: usize,
+    pub active: bool,
+    pub tz: i64,
+    pub thumbs: &'a mut Thumbs,
+}
+
+impl Tab {
+    /// 清單本體：三種檢視共用「以行為單位」的虛擬化，只繪製看得到的行
+    pub fn list_ui(&mut self, ui: &mut Ui, s: &mut Settings, lc: &mut ListCtx, actions: &mut Vec<Action>) {
         let search = self.mode == Mode::Search;
+        let pid = lc.pane_id;
         let full_w = ui.available_width();
-        let (w_size, w_time) = (80.0, 124.0);
-        // 搜尋模式不顯示類型欄，名稱與所在資料夾各占一半
-        let w_kind = if search { 0.0 } else { 64.0 };
-        let rest = (full_w - w_size - w_time - w_kind - 16.0).max(120.0);
-        let (w_name, w_dir) = if search { (rest * 0.5, rest * 0.5) } else { (rest, 0.0) };
-        // 標題列：點擊排序
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            let mut hdr = |ui: &mut Ui, label: &str, key: Option<SortKey>, w: f32| {
+        let lh = self.line_h(s);
+        self.last_line_h = lh;
+        let font = FontId::proportional(s.font_size);
+        let small = FontId::proportional((s.font_size - 1.0).max(9.0));
+        let vis = ui.visuals().clone();
+        let text_col = vis.text_color();
+        let weak = vis.weak_text_color();
+        let acc = theme::accent(s);
+        let sel_fill = vis.selection.bg_fill;
+        let hover_fill = vis.widgets.hovered.weak_bg_fill;
+
+        // ---- 欄位配置（詳細資料）----
+        let c = s.columns.clone();
+        let mut fixed: Vec<(&'static str, Option<SortKey>, f32, u8)> = vec![]; // (標題, 排序鍵, 寬, 欄位代號)
+        if search {
+            fixed.push(("所在資料夾", None, c.w_dir, 0));
+        }
+        if c.modified {
+            fixed.push(("修改日期", Some(SortKey::Modified), c.w_modified, 1));
+        }
+        if c.kind && !search {
+            fixed.push(("類型", Some(SortKey::Kind), c.w_kind, 2));
+        }
+        if c.size {
+            fixed.push(("大小", Some(SortKey::Size), c.w_size, 3));
+        }
+        let content_w = full_w - 14.0; // 預留捲軸
+        let mut fixed_sum: f32 = fixed.iter().map(|f| f.2).sum();
+        // 視窗太窄：等比例縮小固定欄，讓名稱欄至少保有 160px，所有欄位都看得到
+        let min_name = 160.0;
+        if fixed_sum > 0.0 && content_w - fixed_sum < min_name {
+            let k = ((content_w - min_name) / fixed_sum).clamp(0.2, 1.0);
+            for f in fixed.iter_mut() {
+                f.2 = (f.2 * k).max(40.0);
+            }
+            fixed_sum = fixed.iter().map(|f| f.2).sum();
+        }
+        let w_name = (content_w - fixed_sum).max(80.0);
+
+        if self.view_mode == ViewMode::Details {
+            let (hr, _) = ui.allocate_exact_size(Vec2::new(full_w, 28.0), Sense::hover());
+            let p = ui.painter_at(hr);
+            p.line_segment([hr.left_bottom(), hr.right_bottom()], Stroke::new(1.0_f32, vis.widgets.noninteractive.bg_stroke.color));
+            let mut x = hr.left();
+            let mut cols: Vec<(&str, Option<SortKey>, f32, u8)> = vec![("名稱", Some(SortKey::Name), w_name, 9)];
+            cols.extend(fixed.iter().copied());
+            let mut header_menu = false;
+            for (i, (label, key, w, code)) in cols.iter().copied().enumerate() {
+                let cr = Rect::from_min_size(Pos2::new(x, hr.top()), Vec2::new(w, hr.height()));
+                let r = ui.interact(cr, ui.id().with(("hdr", pid, i)), Sense::click());
+                rec(|| format!("p{}.hdr.{}", pid, label), cr);
+                if r.hovered() {
+                    p.rect_filled(cr.shrink(2.0), 4.0, hover_fill);
+                }
                 let arrow = match key {
-                    Some(k) if k == self.sort => if self.desc { " ▼" } else { " ▲" },
+                    Some(k) if k == self.sort => if self.desc { ph::CARET_DOWN } else { ph::CARET_UP },
                     _ => "",
                 };
-                let r = ui.add_sized([w, 20.0], egui::Button::new(format!("{}{}", label, arrow)).frame(false));
-                if let Some(k) = key {
-                    if r.clicked() {
+                let right = code == 3;
+                let pos = if right { Pos2::new(cr.right() - 10.0, cr.center().y) } else { Pos2::new(cr.left() + 10.0, cr.center().y) };
+                p.with_clip_rect(cr).text(pos, if right { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }, format!("{} {}", label, arrow), small.clone(), weak);
+                if r.clicked() {
+                    if let Some(k) = key {
                         if self.sort == k {
                             self.desc = !self.desc;
                         } else {
@@ -510,193 +760,779 @@ impl Tab {
                         }
                         self.view_dirty = true;
                     }
+                    actions.push(Action::Activate);
                 }
-            };
-            hdr(ui, "名稱", Some(SortKey::Name), w_name);
-            if search {
-                hdr(ui, "所在資料夾", None, w_dir);
+                if r.secondary_clicked() {
+                    header_menu = true;
+                }
+                r.context_menu(|ui| {
+                    ui.label(egui::RichText::new("顯示欄位").weak());
+                    ui.checkbox(&mut s.columns.modified, "修改日期");
+                    ui.checkbox(&mut s.columns.kind, "類型");
+                    ui.checkbox(&mut s.columns.size, "大小");
+                    if ui.button("還原預設欄寬").clicked() {
+                        let d = crate::settings::Columns::default();
+                        s.columns.w_modified = d.w_modified;
+                        s.columns.w_kind = d.w_kind;
+                        s.columns.w_size = d.w_size;
+                        s.columns.w_dir = d.w_dir;
+                        ui.close_menu();
+                    }
+                });
+                // 固定欄左緣可拖曳改寬
+                if code != 9 {
+                    let hr2 = Rect::from_center_size(Pos2::new(cr.left(), cr.center().y), Vec2::new(8.0, cr.height()));
+                    let h = ui.interact(hr2, ui.id().with(("resize", pid, code)), Sense::drag());
+                    rec(|| format!("p{}.resize.{}", pid, code), hr2);
+                    if h.hovered() || h.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        p.line_segment([hr2.center_top() + Vec2::new(0.0, 6.0), hr2.center_bottom() - Vec2::new(0.0, 6.0)], Stroke::new(2.0_f32, acc));
+                    } else {
+                        p.line_segment([hr2.center_top() + Vec2::new(0.0, 8.0), hr2.center_bottom() - Vec2::new(0.0, 8.0)], Stroke::new(1.0_f32, vis.widgets.noninteractive.bg_stroke.color));
+                    }
+                    if h.dragged() {
+                        let dx = h.drag_delta().x;
+                        let wref = match code {
+                            0 => &mut s.columns.w_dir,
+                            1 => &mut s.columns.w_modified,
+                            2 => &mut s.columns.w_kind,
+                            _ => &mut s.columns.w_size,
+                        };
+                        *wref = (*wref - dx).clamp(50.0, 600.0);
+                    }
+                }
+                x += w;
             }
-            if !search {
-                hdr(ui, "類型", Some(SortKey::Kind), w_kind);
-            }
-            hdr(ui, "大小", Some(SortKey::Size), w_size);
-            hdr(ui, "修改日期", Some(SortKey::Modified), w_time);
-        });
-        ui.separator();
-        if let Some(e) = &self.error {
-            ui.colored_label(Color32::LIGHT_RED, format!("無法開啟此資料夾：{}", e));
+            let _ = header_menu;
         }
-        // 背景互動區必須「先」登記：egui 以登記順序決定誰在上層，晚登記的在最上面。
-        // 若放在清單之後，這個覆蓋整個清單的 Sense::click 會搶走所有列的點擊（滑鼠完全點不到項目）。
-        let bg_rect = ui.available_rect_before_wrap();
-        let rest = ui.interact(bg_rect, ui.id().with(("bg", pane_id)), Sense::click());
-        let n = self.view.len();
-        let tz = local_offset_secs();
-        // show_rows 的列高會加上 item_spacing，設 0 讓列高正好是 ROW_H（捲動定位才準）
-        ui.spacing_mut().item_spacing.y = 0.0;
-        let mut sa = egui::ScrollArea::vertical().id_salt(("list", pane_id)).auto_shrink([false, false]);
+
+        // ---- 行配置 ----
+        let (per_line, cell_w) = match self.view_mode {
+            ViewMode::Details => (1usize, content_w),
+            ViewMode::List => {
+                let n = ((content_w / 260.0).floor() as usize).max(1);
+                (n, content_w / n as f32)
+            }
+            ViewMode::Grid => {
+                let n = ((content_w / 112.0).floor() as usize).max(1);
+                (n, content_w / n as f32)
+            }
+        };
+        self.per_line = per_line;
+        let n_items = self.view.len();
+        let n_lines = n_items.div_ceil(per_line);
+
+        let mut sa = egui::ScrollArea::vertical().id_salt(("list", pid)).auto_shrink([false, false]);
         if let Some(y) = self.scroll_set.take() {
             sa = sa.vertical_scroll_offset(y);
         }
-        let font = FontId::proportional(14.0);
-        let small = FontId::proportional(13.0);
-        let mut clicked: Option<(usize, Modifiers, bool)> = None;
-        let mut ctx_menu_target: Option<usize> = None;
-        let out = sa.show_rows(ui, ROW_H, n, |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let text_col = ui.visuals().text_color();
-            let weak = ui.visuals().weak_text_color();
-            let sel_bg = ui.visuals().selection.bg_fill;
-            let hover_bg = ui.visuals().widgets.hovered.weak_bg_fill;
-            for pos in range {
-                let id = self.view[pos];
-                let e = &self.entries[id as usize];
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click());
-                if !ui.is_rect_visible(rect) {
-                    continue;
-                }
-                let painter = ui.painter();
-                if self.selected.contains(&id) {
-                    painter.rect_filled(rect, 2.0, sel_bg);
-                } else if resp.hovered() {
-                    painter.rect_filled(rect, 2.0, hover_bg);
-                }
-                if self.cursor == Some(pos) {
-                    painter.rect_stroke(rect.shrink(0.5), 2.0, egui::Stroke::new(1.0_f32, weak), egui::StrokeKind::Inside);
-                }
-                let y = rect.center().y;
-                let mut x = rect.left() + 4.0;
-                let icon = if e.is_dir { "📁" } else { file_icon(&e.extension_lower()) };
-                let col_rect = |x0: f32, w: f32| Rect::from_min_max(egui::pos2(x0, rect.top()), egui::pos2(x0 + w - 6.0, rect.bottom()));
-                let p = painter.with_clip_rect(col_rect(x, w_name));
-                p.text(egui::pos2(x, y), Align2::LEFT_CENTER, icon, font.clone(), if e.is_dir { Color32::from_rgb(230, 190, 80) } else { weak });
-                let name_col = if e.hidden { weak } else { text_col };
-                p.text(egui::pos2(x + 22.0, y), Align2::LEFT_CENTER, e.name(), font.clone(), name_col);
-                x += w_name;
-                if search {
-                    let p = painter.with_clip_rect(col_rect(x, w_dir));
-                    let parent = e.path.parent().map(|pp| {
-                        pp.strip_prefix(&self.search_root).map(|r| r.display().to_string()).unwrap_or_else(|_| pp.display().to_string())
-                    });
-                    p.text(egui::pos2(x, y), Align2::LEFT_CENTER, parent.unwrap_or_default(), small.clone(), weak);
-                    x += w_dir;
-                }
-                if !search {
-                    let p = painter.with_clip_rect(col_rect(x, w_kind));
-                    let kind = if e.is_dir { "資料夾".to_string() } else { e.extension_lower().to_uppercase() };
-                    p.text(egui::pos2(x, y), Align2::LEFT_CENTER, kind, small.clone(), weak);
-                    x += w_kind;
-                }
-                if !e.is_dir {
-                    painter.text(egui::pos2(x + w_size - 10.0, y), Align2::RIGHT_CENTER, format_size(e.size), small.clone(), weak);
-                }
-                x += w_size;
-                let p = painter.with_clip_rect(col_rect(x, w_time));
-                p.text(egui::pos2(x + 4.0, y), Align2::LEFT_CENTER, format_time(e.modified, tz), small.clone(), weak);
+        let ctx = ui.ctx().clone();
+        let out = sa.show_viewport(ui, |ui, viewport| {
+            ui.set_height(n_lines as f32 * lh);
+            ui.set_width(content_w);
+            let origin = ui.max_rect().min; // 內容座標 (0,0) 的螢幕位置
+            let clip = ui.clip_rect();
+            self.viewport = clip;
+            let item_rect = |pos: usize| -> Rect {
+                let line = pos / per_line;
+                let col = pos % per_line;
+                Rect::from_min_size(origin + Vec2::new(col as f32 * cell_w, line as f32 * lh), Vec2::new(cell_w, lh))
+            };
+            // 背景先註冊（在最底層）：框選、空白處右鍵、拖放到目前資料夾
+            let bg = ui.interact(clip, ui.id().with(("bg", pid)), Sense::click_and_drag());
+            rec(|| format!("p{}.bg", pid), clip);
+            let painter = ui.painter().clone();
 
-                if resp.double_clicked() {
-                    clicked = Some((pos, Modifiers::NONE, true));
-                } else if resp.clicked() {
-                    clicked = Some((pos, ui.input(|i| i.modifiers), false));
-                } else if resp.secondary_clicked() {
-                    ctx_menu_target = Some(pos);
+            let first = ((viewport.min.y / lh).floor().max(0.0)) as usize;
+            let last = (((viewport.max.y / lh).ceil()) as usize).min(n_lines);
+            let mut clicked_any = false;
+            let payload = egui::DragAndDrop::payload::<DragPayload>(&ctx);
+            let mods = ctx.input(|i| i.modifiers);
+            let mut ctx_menu_item: Option<(Rect, egui::Response)> = None;
+            let mut evs: Vec<Ev> = Vec::new();
+
+            for line in first..last {
+                for col in 0..per_line {
+                    let pos = line * per_line + col;
+                    if pos >= n_items {
+                        break;
+                    }
+                    let id = self.view[pos];
+                    let e = &self.entries[id as usize];
+                    let r = item_rect(pos);
+                    let selected = self.selected.contains(&id);
+                    let is_cursor = self.cursor == Some(pos);
+                    // 列同時感應點擊與拖曳：從名稱拖＝拖放檔案，從空白處拖＝框選（和檔案總管一樣）
+                    let row = ui.interact(r, ui.id().with(("row", pid, id)), Sense::click_and_drag());
+                    rec(|| format!("p{}.item.{}", pid, e.name()), r);
+                    // 拖曳把手：詳細資料／清單是名稱區，大圖示是整格
+                    let name_rect = match self.view_mode {
+                        ViewMode::Grid => r.shrink(4.0),
+                        _ => {
+                            let tw = ui.fonts(|f| f.layout_no_wrap(e.name().into_owned(), font.clone(), text_col).size().x);
+                            let maxw = if self.view_mode == ViewMode::Details { w_name } else { cell_w };
+                            Rect::from_min_size(r.min, Vec2::new((36.0 + tw + 8.0).min(maxw), r.height()))
+                        }
+                    };
+                    let rr = r.shrink2(Vec2::new(3.0, 1.5));
+                    // 拖放目標
+                    let mut drop_hl = false;
+                    if e.is_dir {
+                        if let Some(pl) = &payload {
+                            if row.contains_pointer() && drag_valid(&pl.paths, &e.path) {
+                                drop_hl = true;
+                                if let Some(pl) = row.dnd_release_payload::<DragPayload>() {
+                                    let mov = drop_is_move(&ctx, &pl.paths, &e.path);
+                                    actions.push(Action::Drop { paths: pl.paths.clone(), dest: e.path.to_path_buf(), mov });
+                                }
+                            }
+                        }
+                    }
+                    if selected {
+                        painter.rect_filled(rr, 4.0, sel_fill);
+                    } else if row.hovered() || drop_hl {
+                        painter.rect_filled(rr, 4.0, hover_fill);
+                    }
+                    if drop_hl {
+                        painter.rect_stroke(rr, 4.0, Stroke::new(1.5_f32, acc), egui::StrokeKind::Inside);
+                    } else if is_cursor && lc.active {
+                        painter.rect_stroke(rr, 4.0, Stroke::new(1.0_f32, acc.gamma_multiply(0.8)), egui::StrokeKind::Inside);
+                    }
+                    if selected && self.view_mode != ViewMode::Grid {
+                        // Win11 左側強調色小條
+                        let bar = Rect::from_min_size(Pos2::new(rr.left() + 1.0, rr.center().y - lh * 0.22), Vec2::new(3.0, lh * 0.44));
+                        painter.rect_filled(bar, 2.0, acc);
+                    }
+                    let ext = if e.is_dir { String::new() } else { e.extension_lower() };
+                    let (glyph, gcol) = theme::file_icon(&ext, e.is_dir);
+                    let editing = matches!(&self.renaming, Some((rid, _, _)) if *rid == id);
+                    match self.view_mode {
+                        ViewMode::Grid => {
+                            let icon_area = Rect::from_min_size(r.min + Vec2::new(0.0, 6.0), Vec2::new(r.width(), 76.0));
+                            let mut drew = false;
+                            if !e.is_dir && wants_thumb(&ext) {
+                                if let Some(t) = lc.thumbs.get(&ctx, &e.path) {
+                                    let sz = t.size_vec2();
+                                    let k = (72.0 / sz.x.max(sz.y)).min(1.0);
+                                    let ir = Rect::from_center_size(icon_area.center(), sz * k);
+                                    painter.image(t.id(), ir, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                                    drew = true;
+                                }
+                            }
+                            if !drew {
+                                painter.text(icon_area.center(), Align2::CENTER_CENTER, glyph, theme::icon_font(56.0, e.is_dir), gcol);
+                            }
+                            let tr = Rect::from_min_max(Pos2::new(r.left() + 4.0, icon_area.bottom() + 2.0), Pos2::new(r.right() - 4.0, r.bottom() - 2.0));
+                            if !editing {
+                                let mut job = egui::text::LayoutJob::simple(e.name().into_owned(), small.clone(), text_col, tr.width());
+                                job.wrap.max_rows = 2;
+                                job.wrap.break_anywhere = true;
+                                job.halign = egui::Align::Center;
+                                let g = ui.fonts(|f| f.layout_job(job));
+                                painter.with_clip_rect(tr).galley(Pos2::new(tr.center().x, tr.top()), g, text_col);
+                            }
+                        }
+                        _ => {
+                            let y = r.center().y;
+                            painter.text(Pos2::new(r.left() + 20.0, y), Align2::CENTER_CENTER, glyph, theme::icon_font(s.font_size + 4.0, e.is_dir), gcol);
+                            let nw = if self.view_mode == ViewMode::Details { w_name } else { cell_w };
+                            let nr = Rect::from_min_max(Pos2::new(r.left() + 36.0, r.top()), Pos2::new(r.left() + nw - 6.0, r.bottom()));
+                            if !editing {
+                                let col = if e.hidden { weak } else { text_col };
+                                painter.with_clip_rect(nr).text(Pos2::new(nr.left(), y), Align2::LEFT_CENTER, e.name(), font.clone(), col);
+                            }
+                            if self.view_mode == ViewMode::Details {
+                                let mut x = r.left() + w_name;
+                                for &(_, _, w, code) in &fixed {
+                                    let cr = Rect::from_min_size(Pos2::new(x, r.top()), Vec2::new(w, r.height())).shrink2(Vec2::new(8.0, 0.0));
+                                    let pc = painter.with_clip_rect(cr);
+                                    match code {
+                                        0 => {
+                                            let d = e.path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+                                            pc.text(Pos2::new(cr.left(), y), Align2::LEFT_CENTER, d, small.clone(), weak);
+                                        }
+                                        1 => {
+                                            if e.modified != i64::MIN {
+                                                pc.text(Pos2::new(cr.left(), y), Align2::LEFT_CENTER, format_time(e.modified, lc.tz), small.clone(), weak);
+                                            }
+                                        }
+                                        2 => {
+                                            let k = if e.is_dir { "資料夾".to_string() } else if ext.is_empty() { "檔案".into() } else { ext.to_uppercase() };
+                                            pc.text(Pos2::new(cr.left(), y), Align2::LEFT_CENTER, k, small.clone(), weak);
+                                        }
+                                        _ => {
+                                            if !e.is_dir {
+                                                pc.text(Pos2::new(cr.right(), y), Align2::RIGHT_CENTER, format_size(e.size), small.clone(), weak);
+                                            }
+                                        }
+                                    }
+                                    x += w;
+                                }
+                            }
+                        }
+                    }
+                    // 行內重新命名
+                    if editing {
+                        let er = match self.view_mode {
+                            ViewMode::Grid => Rect::from_min_max(Pos2::new(r.left() + 2.0, r.bottom() - 30.0), Pos2::new(r.right() - 2.0, r.bottom() - 4.0)),
+                            ViewMode::Details => Rect::from_min_max(Pos2::new(r.left() + 32.0, r.top() + 2.0), Pos2::new(r.left() + w_name - 4.0, r.bottom() - 2.0)),
+                            ViewMode::List => Rect::from_min_max(Pos2::new(r.left() + 32.0, r.top() + 2.0), Pos2::new(r.right() - 4.0, r.bottom() - 2.0)),
+                        };
+                        let (_, text, first) = self.renaming.as_mut().unwrap();
+                        let te_id = ui.id().with(("rename", pid));
+                        let out = egui::TextEdit::singleline(text).id(te_id).font(font.clone()).show(&mut ui.new_child(egui::UiBuilder::new().max_rect(er)));
+                        rec(|| format!("p{}.rename", pid), er);
+                        if *first {
+                            *first = false;
+                            out.response.request_focus();
+                            // 預設只選主檔名（不含副檔名），和檔案總管一樣
+                            let stem_len = if e.is_dir { text.chars().count() } else { text.rfind('.').filter(|&i| i > 0).map(|i| text[..i].chars().count()).unwrap_or(text.chars().count()) };
+                            let mut st = out.state.clone();
+                            st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(stem_len))));
+                            st.store(&ctx, te_id);
+                        }
+                        let enter = ctx.input(|i| i.key_pressed(Key::Enter));
+                        let esc = ctx.input(|i| i.key_pressed(Key::Escape));
+                        if esc {
+                            self.renaming = None;
+                        } else if out.response.lost_focus() || enter {
+                            let new = text.trim().to_string();
+                            let old = e.name().into_owned();
+                            let p = e.path.to_path_buf();
+                            self.renaming = None;
+                            if !new.is_empty() && new != old {
+                                actions.push(Action::RenameCommit(p, new));
+                            }
+                        }
+                    }
+                    // 滑鼠（先記下，迴圈後再處理，避免借用衝突）
+                    if row.clicked() {
+                        evs.push(Ev::Click(pos));
+                    }
+                    if row.double_clicked() {
+                        evs.push(Ev::Double(pos));
+                    }
+                    if row.middle_clicked() && e.is_dir {
+                        actions.push(Action::OpenInNewTab(e.path.to_path_buf()));
+                    }
+                    if row.secondary_clicked() {
+                        evs.push(Ev::Secondary(pos));
+                    }
+                    if row.drag_started() {
+                        let origin = ctx.input(|i| i.pointer.press_origin()).unwrap_or(r.center());
+                        if name_rect.contains(origin) {
+                            evs.push(Ev::DragStart(pos));
+                        } else {
+                            evs.push(Ev::BoxStart(origin));
+                        }
+                    }
+                    if row.secondary_clicked() || row.context_menu_opened() {
+                        ctx_menu_item = Some((r, row));
+                    }
                 }
-                resp.context_menu(|ui| {
-                    row_menu(ui, e, search, actions);
-                });
             }
+            // 雙擊必須兩下都點在同一個項目（egui 只看時間間隔）
+            let prev_click = self.last_click;
+            for ev in evs {
+                match ev {
+                    Ev::Click(pos) => {
+                        clicked_any = true;
+                        self.last_click = Some(pos);
+                        self.set_cursor(pos, mods.command, mods.shift);
+                    }
+                    Ev::Double(pos) if prev_click != Some(pos) => {}
+                    Ev::Double(pos) => {
+                        let e = &self.entries[self.view[pos] as usize];
+                        let (p, d) = (e.path.to_path_buf(), e.is_dir);
+                        if d {
+                            self.navigate(p, &ctx);
+                            return (true, None::<()>);
+                        } else {
+                            actions.push(Action::OpenFile(p));
+                        }
+                    }
+                    Ev::Secondary(pos) => {
+                        clicked_any = true;
+                        if !self.selected.contains(&self.view[pos]) {
+                            self.set_cursor(pos, false, false);
+                        } else {
+                            self.cursor = Some(pos);
+                        }
+                    }
+                    Ev::DragStart(pos) => {
+                        if !self.selected.contains(&self.view[pos]) {
+                            self.set_cursor(pos, false, false);
+                        }
+                        let paths = self.selected_paths();
+                        egui::DragAndDrop::set_payload(&ctx, DragPayload { paths });
+                        clicked_any = true;
+                    }
+                    Ev::BoxStart(o) => {
+                        let base = if mods.command { self.selected.clone() } else { HashSet::new() };
+                        self.box_sel = Some(BoxSel { start: (o - origin).to_pos2(), base });
+                        clicked_any = true;
+                    }
+                }
+            }
+
+            // 項目右鍵選單
+            if let Some((_, row)) = ctx_menu_item {
+                let info = self.cursor_entry().map(|e| ItemInfo { path: e.path.to_path_buf(), is_dir: e.is_dir, multi: self.selected.len() > 1 });
+                if let Some(info) = info {
+                    row.context_menu(|ui| item_menu(ui, &info, s, actions));
+                }
+            }
+
+            // 空白／讀取中／錯誤狀態
+            if n_items == 0 {
+                let c = clip.center() - Vec2::new(0.0, 30.0);
+                let (icon, msg, sub): (&str, String, String) = if let Some(err) = &self.error {
+                    (ph::WARNING_CIRCLE, "無法開啟此資料夾".into(), err.clone())
+                } else if self.loading {
+                    (ph::HOURGLASS, if search { "搜尋中…".into() } else { "讀取中…".into() }, String::new())
+                } else if !self.filter.is_empty() {
+                    (ph::FUNNEL, format!("沒有符合「{}」的項目", self.filter), String::new())
+                } else if search {
+                    (ph::MAGNIFYING_GLASS, "找不到符合的項目".into(), String::new())
+                } else {
+                    (ph::FOLDER_OPEN, "此資料夾是空的".into(), "按右鍵可新增資料夾，或把檔案拖進來".into())
+                };
+                let ic = if self.error.is_some() { Color32::from_rgb(220, 80, 60) } else { weak };
+                painter.text(c, Align2::CENTER_CENTER, icon, FontId::proportional(48.0), ic);
+                painter.text(c + Vec2::new(0.0, 44.0), Align2::CENTER_CENTER, msg, FontId::proportional(s.font_size + 2.0), text_col);
+                if !sub.is_empty() {
+                    painter.text(c + Vec2::new(0.0, 68.0), Align2::CENTER_CENTER, sub, small.clone(), weak);
+                }
+                if self.error.is_some() {
+                    let br = Rect::from_center_size(c + Vec2::new(0.0, 104.0), Vec2::new(96.0, 30.0));
+                    rec(|| format!("p{}.retry", pid), br);
+                    if ui.put(br, egui::Button::new(format!("{} 重試", ph::ARROW_CLOCKWISE))).clicked() {
+                        self.reload(&ctx);
+                        return (true, None);
+                    }
+                }
+            }
+
+            // 拖放到窗格空白處＝放進目前資料夾
+            if let Some(pl) = &payload {
+                if self.mode == Mode::Dir && !platform::is_root_view(&self.path) && bg.contains_pointer() && drag_valid(&pl.paths, &self.path) {
+                    painter.rect_stroke(clip.shrink(2.0), 6.0, Stroke::new(2.0_f32, acc.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+                    if let Some(pl) = bg.dnd_release_payload::<DragPayload>() {
+                        let mov = drop_is_move(&ctx, &pl.paths, &self.path);
+                        actions.push(Action::Drop { paths: pl.paths.clone(), dest: self.path.clone(), mov });
+                    }
+                }
+            }
+
+            // 框選
+            if bg.drag_started() && payload.is_none() && self.box_sel.is_none() {
+                if let Some(pp) = ctx.input(|i| i.pointer.press_origin()).or(bg.interact_pointer_pos()) {
+                    let start = (pp - origin).to_pos2();
+                    let base = if mods.command { self.selected.clone() } else { HashSet::new() };
+                    self.box_sel = Some(BoxSel { start, base });
+                }
+            }
+            let primary_down = ctx.input(|i| i.pointer.primary_down());
+            if let Some(bs) = &self.box_sel {
+                if primary_down {
+                    if let Some(pp) = ctx.input(|i| i.pointer.latest_pos()) {
+                        let cur = (pp - origin).to_pos2();
+                        let sel = Rect::from_two_pos(bs.start, cur);
+                        let mut set = bs.base.clone();
+                        let l0 = (sel.min.y / lh).floor().max(0.0) as usize;
+                        let l1 = ((sel.max.y / lh).floor().max(0.0) as usize).min(n_lines.saturating_sub(1));
+                        let mut lastpos = None;
+                        if n_lines > 0 {
+                            for line in l0..=l1 {
+                                for col in 0..per_line {
+                                    let pos = line * per_line + col;
+                                    if pos >= n_items {
+                                        break;
+                                    }
+                                    let ir = item_rect(pos).translate(-origin.to_vec2()).shrink(2.0);
+                                    let hit = match self.view_mode {
+                                        ViewMode::Details => ir.intersects(sel) && sel.min.x < w_name,
+                                        _ => ir.intersects(sel),
+                                    };
+                                    if hit {
+                                        set.insert(self.view[pos]);
+                                        lastpos = Some(pos);
+                                    }
+                                }
+                            }
+                        }
+                        self.selected = set;
+                        if lastpos.is_some() {
+                            self.cursor = lastpos;
+                        }
+                        let sr = sel.translate(origin.to_vec2()).intersect(clip);
+                        painter.rect_filled(sr, 2.0, acc.gamma_multiply(0.18));
+                        painter.rect_stroke(sr, 2.0, Stroke::new(1.0_f32, acc), egui::StrokeKind::Inside);
+                        // 拖到邊緣自動捲動
+                        if pp.y > clip.bottom() - 4.0 {
+                            self.scroll_set = Some(viewport.min.y + 18.0);
+                            ctx.request_repaint();
+                        } else if pp.y < clip.top() + 4.0 {
+                            self.scroll_set = Some((viewport.min.y - 18.0).max(0.0));
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+                if !primary_down {
+                    self.box_sel = None;
+                }
+            }
+            if bg.clicked() {
+                clicked_any = true;
+                if !mods.command && !mods.shift {
+                    self.selected.clear();
+                }
+            }
+            if bg.secondary_clicked() {
+                clicked_any = true;
+                self.selected.clear();
+                self.cursor = None;
+            }
+            let in_folder = self.mode == Mode::Dir && !platform::is_root_view(&self.path);
+            let vm = &mut self.view_mode;
+            let (sort, desc) = (&mut self.sort, &mut self.desc);
+            let mut dirty = false;
+            let mut do_reload = false;
+            bg.context_menu(|ui| {
+                ui.menu_button(format!("{}  檢視", ph::SQUARES_FOUR), |ui| {
+                    for m in [ViewMode::Details, ViewMode::List, ViewMode::Grid] {
+                        if ui.radio_value(vm, m, m.label()).clicked() {
+                            ui.close_menu();
+                        }
+                    }
+                });
+                ui.menu_button(format!("{}  排序方式", ph::SORT_ASCENDING), |ui| {
+                    for (k, l) in [(SortKey::Name, "名稱"), (SortKey::Modified, "修改日期"), (SortKey::Kind, "類型"), (SortKey::Size, "大小")] {
+                        if ui.radio_value(sort, k, l).clicked() {
+                            dirty = true;
+                            ui.close_menu();
+                        }
+                    }
+                    ui.separator();
+                    if ui.radio_value(desc, false, "遞增").clicked() || false {
+                        dirty = true;
+                        ui.close_menu();
+                    }
+                    if ui.radio_value(desc, true, "遞減").clicked() {
+                        dirty = true;
+                        ui.close_menu();
+                    }
+                });
+                if ui.button(format!("{}  重新整理", ph::ARROW_CLOCKWISE)).clicked() {
+                    do_reload = true;
+                    ui.close_menu();
+                }
+                if in_folder {
+                    ui.separator();
+                    if ui.button(format!("{}  貼上", ph::CLIPBOARD)).clicked() {
+                        actions.push(Action::Paste);
+                        ui.close_menu();
+                    }
+                    let nf = ui.button(format!("{}  新增資料夾", ph::FOLDER_SIMPLE_PLUS));
+                    rec(|| "menu.bg.新增資料夾".into(), nf.rect);
+                    if nf.clicked() {
+                        actions.push(Action::NewFolder);
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button(format!("{}  複製此資料夾路徑", ph::LINK)).clicked() {
+                        actions.push(Action::CopyPath);
+                        ui.close_menu();
+                    }
+                    if ui.button(format!("{}  在檔案總管中開啟", ph::FOLDER_SIMPLE)).clicked() {
+                        actions.push(Action::Reveal(PathBuf::new()));
+                        ui.close_menu();
+                    }
+                    if ui.button(format!("{}  內容", ph::INFO)).clicked() {
+                        actions.push(Action::Properties);
+                        ui.close_menu();
+                    }
+                    if ui.button(format!("{}  顯示更多選項", ph::DOTS_THREE)).clicked() {
+                        actions.push(Action::ShellMenu);
+                        ui.close_menu();
+                    }
+                }
+            });
+            if dirty {
+                self.view_dirty = true;
+            }
+            if do_reload {
+                self.reload(&ctx);
+            }
+            (clicked_any, None)
         });
+        let (clicked_any, _) = out.inner;
         self.scroll_offset = out.state.offset.y;
         self.view_h = out.inner_rect.height();
-        if let Some(pos) = ctx_menu_target {
+        if clicked_any {
             actions.push(Action::Activate);
-            if !self.selected.contains(&self.view[pos]) {
-                self.set_cursor(pos, false, false);
-            } else {
-                self.cursor = Some(pos);
+        }
+    }
+}
+
+pub struct Pane {
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+}
+
+impl Pane {
+    pub fn tab(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+    pub fn tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
+    pub fn close_tab(&mut self, i: usize) {
+        if self.tabs.len() > 1 && i < self.tabs.len() {
+            self.tabs.remove(i);
+            if self.active >= self.tabs.len() || self.active > i {
+                self.active = self.active.saturating_sub(1).min(self.tabs.len() - 1);
             }
         }
-        if let Some((pos, m, dbl)) = clicked {
-            actions.push(Action::Activate);
-            if dbl {
-                let e = &self.entries[self.view[pos] as usize];
-                let (p, d) = (e.path.to_path_buf(), e.is_dir);
-                if d {
-                    self.navigate(p, ui.ctx());
-                } else {
-                    actions.push(Action::OpenFile(p));
+    }
+
+    /// Win11 風格分頁列
+    pub fn tabs_ui(&mut self, ui: &mut Ui, pid: usize, s: &Settings, new_tab: &mut bool, actions: &mut Vec<Action>) {
+        let vis = ui.visuals().clone();
+        let font = FontId::proportional(s.font_size - 0.5);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let mut close = None;
+            for i in 0..self.tabs.len() {
+                let title = self.tabs[i].title();
+                let icon = if self.tabs[i].mode == Mode::Search { ph::MAGNIFYING_GLASS } else { egui_phosphor::fill::FOLDER };
+                let tw = ui.fonts(|f| f.layout_no_wrap(title.clone(), font.clone(), Color32::WHITE).size().x);
+                let w = (tw + 64.0).clamp(90.0, 220.0);
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+                rec(|| format!("p{}.tab.{}", pid, i), r);
+                let active = i == self.active;
+                let p = ui.painter();
+                if active {
+                    p.rect_filled(r, CornerRadiusTop::r(), vis.extreme_bg_color);
+                    p.rect_filled(Rect::from_min_size(Pos2::new(r.left() + 10.0, r.bottom() - 2.0), Vec2::new(r.width() - 20.0, 2.0)), 1.0, theme::accent(s));
+                } else if resp.hovered() {
+                    p.rect_filled(r, CornerRadiusTop::r(), vis.widgets.hovered.weak_bg_fill);
                 }
-            } else {
-                self.set_cursor(pos, m.command, m.shift);
+                let col = if self.tabs[i].mode == Mode::Search { vis.text_color() } else { Color32::from_rgb(234, 182, 58) };
+                let ifont = if self.tabs[i].mode == Mode::Search { FontId::proportional(15.0) } else { theme::icon_font(15.0, true) };
+                p.text(Pos2::new(r.left() + 16.0, r.center().y), Align2::CENTER_CENTER, icon, ifont, col);
+                let tr = Rect::from_min_max(Pos2::new(r.left() + 28.0, r.top()), Pos2::new(r.right() - 26.0, r.bottom()));
+                p.with_clip_rect(tr).text(Pos2::new(tr.left(), r.center().y), Align2::LEFT_CENTER, &title, font.clone(), if active { vis.strong_text_color() } else { vis.text_color() });
+                let xr = Rect::from_center_size(Pos2::new(r.right() - 14.0, r.center().y), Vec2::splat(20.0));
+                let xresp = ui.interact(xr, ui.id().with(("tabx", pid, i)), Sense::click());
+                rec(|| format!("p{}.tabx.{}", pid, i), xr);
+                if self.tabs.len() > 1 && (resp.hovered() || active || xresp.hovered()) {
+                    if xresp.hovered() {
+                        ui.painter().rect_filled(xr, 4.0, vis.widgets.hovered.bg_fill);
+                    }
+                    ui.painter().text(xr.center(), Align2::CENTER_CENTER, ph::X, FontId::proportional(12.0), vis.text_color());
+                }
+                if xresp.clicked() || resp.middle_clicked() {
+                    close = Some(i);
+                } else if resp.clicked() {
+                    self.active = i;
+                    actions.push(Action::Activate);
+                }
+                resp.on_hover_text(self.tabs[i].path.display().to_string());
             }
-        }
-        // 空白處點擊或右鍵（背景互動區已在清單之前登記，見上方 bg_rect）
-        if rest.clicked() {
-            actions.push(Action::Activate);
-        }
-        rest.context_menu(|ui| {
-            if ui.button("貼上\tCtrl+V").clicked() {
-                actions.push(Action::Paste);
-                ui.close_menu();
+            let plus = ui.add(egui::Button::new(ph::PLUS).frame(false).min_size(Vec2::new(30.0, 28.0))).on_hover_text(format!("新增分頁 ({})", s.shortcut_text(crate::settings::Cmd::NewTab)));
+            rec(|| format!("p{}.newtab", pid), plus.rect);
+            if plus.clicked() {
+                *new_tab = true;
+                actions.push(Action::Activate);
             }
-            if ui.button("新資料夾\tCtrl+Shift+N").clicked() {
-                actions.push(Action::NewFolder);
-                ui.close_menu();
+            if let Some(i) = close {
+                self.close_tab(i);
+                actions.push(Action::Activate);
             }
         });
-        if n == 0 && !self.loading && self.error.is_none() {
-            ui.painter().text(
-                out.inner_rect.center_top() + Vec2::new(0.0, 40.0),
-                Align2::CENTER_CENTER,
-                if search { "沒有符合的項目" } else { "此資料夾是空的" },
-                FontId::proportional(14.0),
-                ui.visuals().weak_text_color(),
-            );
+    }
+
+    /// 導覽列：上一頁／下一頁／上一層／重新整理 ＋ 麵包屑網址列 ＋ 搜尋框
+    pub fn nav_ui(&mut self, ui: &mut Ui, pid: usize, s: &Settings, has_index: bool, index: Option<Arc<FileIndex>>, actions: &mut Vec<Action>) {
+        let ctx = ui.ctx().clone();
+        let t = self.tab_mut();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let b = |ui: &mut Ui, icon: &str, tip: String, en: bool, name: &str| -> bool {
+                let r = ui.add_enabled(en, egui::Button::new(egui::RichText::new(icon).size(16.0)).frame(false).min_size(Vec2::new(32.0, 30.0))).on_hover_text(tip);
+                rec(|| format!("p{}.{}", pid, name), r.rect);
+                r.clicked()
+            };
+            use crate::settings::Cmd;
+            if b(ui, ph::ARROW_LEFT, format!("上一頁 ({})", s.shortcut_text(Cmd::Back)), !t.back.is_empty(), "back") {
+                t.go_back(&ctx);
+                actions.push(Action::Activate);
+            }
+            if b(ui, ph::ARROW_RIGHT, format!("下一頁 ({})", s.shortcut_text(Cmd::Forward)), !t.fwd.is_empty(), "fwd") {
+                t.go_fwd(&ctx);
+                actions.push(Action::Activate);
+            }
+            if b(ui, ph::ARROW_UP, format!("上一層 ({})", s.shortcut_text(Cmd::Up)), !platform::is_root_view(&t.path) || t.mode == Mode::Search, "up") {
+                t.go_up(&ctx);
+                actions.push(Action::Activate);
+            }
+            if b(ui, ph::ARROW_CLOCKWISE, format!("重新整理 ({})", s.shortcut_text(Cmd::Refresh)), true, "refresh") {
+                t.reload(&ctx);
+                actions.push(Action::Activate);
+            }
+            ui.add_space(4.0);
+            let search_w = (ui.available_width() * 0.25).clamp(110.0, 240.0);
+            let addr_w = ui.available_width() - search_w - 8.0;
+            let (ar, _) = ui.allocate_exact_size(Vec2::new(addr_w, 30.0), Sense::hover());
+            breadcrumb(ui, ar, pid, t, actions);
+            ui.add_space(4.0);
+            let sid = egui::Id::new(("search", pid));
+            let hint = format!("{} 搜尋 {}", ph::MAGNIFYING_GLASS, if t.mode == Mode::Search { t.search_root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() } else { t.title() });
+            let resp = ui.add_sized([search_w - (if has_index { 60.0 } else { 30.0 }), 30.0], egui::TextEdit::singleline(&mut t.search_text).id(sid).hint_text(hint).margin(Vec2::new(8.0, 6.0)));
+            rec(|| format!("p{}.search", pid), resp.rect);
+            if resp.gained_focus() {
+                actions.push(Action::Activate);
+            }
+            if resp.changed() && t.mode == Mode::Dir {
+                t.filter = t.search_text.clone();
+                t.rebuild_view();
+            }
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !t.search_text.is_empty() {
+                t.start_search(&ctx, index.clone());
+            }
+            let rx = ui.add(egui::Button::new(".*").selected(t.search_regex).min_size(Vec2::new(28.0, 30.0))).on_hover_text("使用正規表示式");
+            if rx.clicked() {
+                t.search_regex = !t.search_regex;
+            }
+            if has_index {
+                let ix = ui.add(egui::Button::new(ph::LIGHTNING).selected(t.use_index).min_size(Vec2::new(28.0, 30.0))).on_hover_text("使用索引搜尋（極快）");
+                if ix.clicked() {
+                    t.use_index = !t.use_index;
+                }
+            }
+        });
+    }
+}
+
+
+struct CornerRadiusTop;
+impl CornerRadiusTop {
+    fn r() -> egui::CornerRadius {
+        egui::CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }
+    }
+}
+
+/// 麵包屑：點路段跳轉、點空白處改成可輸入的網址
+fn breadcrumb(ui: &mut Ui, ar: Rect, pid: usize, t: &mut Tab, actions: &mut Vec<Action>) {
+    let ctx = ui.ctx().clone();
+    let vis = ui.visuals().clone();
+    rec(|| format!("p{}.addr", pid), ar);
+    if t.editing_addr {
+        let id = egui::Id::new(("addr", pid));
+        let out = egui::TextEdit::singleline(&mut t.addr).id(id).margin(Vec2::new(8.0, 6.0)).show(&mut ui.new_child(egui::UiBuilder::new().max_rect(ar)));
+        if t.addr_first {
+            t.addr_first = false;
+            out.response.request_focus();
+            let mut st = out.state.clone();
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(t.addr.chars().count()))));
+            st.store(&ctx, id);
+        }
+        if out.response.lost_focus() {
+            if ui.input(|i| i.key_pressed(Key::Enter)) {
+                let p = PathBuf::from(t.addr.trim().trim_matches('"'));
+                if t.addr.trim().is_empty() && cfg!(windows) {
+                    t.navigate(PathBuf::new(), &ctx);
+                } else if p.is_dir() {
+                    t.navigate(p, &ctx);
+                } else if p.is_file() {
+                    actions.push(Action::OpenFile(p));
+                    t.editing_addr = false;
+                } else {
+                    t.status = format!("找不到路徑：{}", p.display());
+                    t.editing_addr = false;
+                }
+            } else {
+                t.editing_addr = false;
+                t.addr = t.path.display().to_string();
+            }
+        }
+        return;
+    }
+    let p = ui.painter_at(ar);
+    p.rect_filled(ar, 6.0, vis.extreme_bg_color);
+    p.rect_stroke(ar, 6.0, vis.widgets.inactive.bg_stroke, egui::StrokeKind::Inside);
+    // 背景先註冊；路段按鈕後註冊、在上層
+    let bg = ui.interact(ar, ui.id().with(("addrbg", pid)), Sense::click());
+    if bg.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::Text);
+    }
+    if bg.clicked() {
+        t.editing_addr = true;
+        t.addr_first = true;
+        actions.push(Action::Activate);
+        ctx.request_repaint();
+    }
+    // 路段
+    let mut segs: Vec<(String, PathBuf)> = vec![];
+    if cfg!(windows) {
+        segs.push(("本機".into(), PathBuf::new()));
+    }
+    if t.mode == Mode::Search {
+        segs.push((format!("搜尋「{}」", t.search_text), t.search_root.clone()));
+    } else if !platform::is_root_view(&t.path) {
+        let anc: Vec<&Path> = t.path.ancestors().collect();
+        for a in anc.into_iter().rev() {
+            let label = match a.file_name() {
+                Some(n) => n.to_string_lossy().into_owned(),
+                None => a.display().to_string().trim_end_matches(['\\', '/']).to_string(),
+            };
+            let label = if label.is_empty() { "/".to_string() } else { label };
+            segs.push((label, a.to_path_buf()));
         }
     }
-}
-
-fn row_menu(ui: &mut Ui, e: &Entry, search: bool, actions: &mut Vec<Action>) {
-    let p = e.path.to_path_buf();
-    let mut item = |ui: &mut Ui, label: &str, a: Action| {
-        if ui.button(label).clicked() {
-            actions.push(a);
-            ui.close_menu();
+    let font = FontId::proportional(ui.style().text_styles[&egui::TextStyle::Body].size);
+    let widths: Vec<f32> = segs.iter().map(|(l, _)| ui.fonts(|f| f.layout_no_wrap(l.clone(), font.clone(), Color32::WHITE).size().x) + 14.0).collect();
+    let chev = 16.0;
+    let avail = ar.width() - 40.0;
+    let mut start = 0;
+    let mut total: f32 = widths.iter().map(|w| w + chev).sum();
+    while total > avail && start + 1 < segs.len() {
+        total -= widths[start] + chev;
+        start += 1;
+    }
+    let mut x = ar.left() + 6.0;
+    if start > 0 {
+        p.text(Pos2::new(x + 6.0, ar.center().y), Align2::LEFT_CENTER, "…", font.clone(), vis.weak_text_color());
+        x += 22.0;
+    }
+    let mut goto = None;
+    let n = segs.len();
+    for (i, (label, path)) in segs.iter().enumerate().skip(start) {
+        let r = Rect::from_min_size(Pos2::new(x, ar.top() + 3.0), Vec2::new(widths[i], ar.height() - 6.0));
+        let resp = ui.interact(r, ui.id().with(("seg", pid, i)), Sense::click());
+        rec(|| format!("p{}.seg.{}", pid, label), r);
+        if resp.hovered() {
+            p.rect_filled(r, 4.0, vis.widgets.hovered.weak_bg_fill);
         }
-    };
-    if !e.is_dir {
-        item(ui, "開啟", Action::OpenFile(p.clone()));
-    } else {
-        item(ui, "在另一個窗格開啟", Action::OpenInOtherPane(p.clone()));
+        let col = if i + 1 == n { vis.strong_text_color() } else { vis.text_color() };
+        p.text(r.center(), Align2::CENTER_CENTER, label, font.clone(), col);
+        if resp.clicked() {
+            goto = Some(path.clone());
+        }
+        x += widths[i];
+        if i + 1 < n {
+            p.text(Pos2::new(x + chev / 2.0, ar.center().y), Align2::CENTER_CENTER, ph::CARET_RIGHT, FontId::proportional(11.0), vis.weak_text_color());
+            x += chev;
+        }
     }
-    if search {
-        item(ui, "開啟所在資料夾", Action::OpenInOtherPane(p.parent().map(|x| x.to_path_buf()).unwrap_or_default()));
-    }
-    ui.separator();
-    item(ui, "複製\tCtrl+C", Action::Copy);
-    item(ui, "剪下\tCtrl+X", Action::Cut);
-    item(ui, "貼上\tCtrl+V", Action::Paste);
-    ui.separator();
-    item(ui, "重新命名\tF2", Action::Rename);
-    item(ui, "批次改名…", Action::BatchRename);
-    item(ui, "移到資源回收筒\tDel", Action::Trash);
-    ui.separator();
-    item(ui, "複製路徑", Action::CopyPath);
-    item(ui, "在檔案總管中顯示", Action::Reveal(p));
-}
-
-pub fn file_icon(ext: &str) -> &'static str {
-    match ext {
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg" | "tif" | "tiff" | "heic" => "🖼",
-        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "flv" | "m4v" | "ts" | "mpg" | "mpeg" | "3gp" => "🎞",
-        "mp3" | "flac" | "wav" | "m4a" | "aac" | "ogg" | "opus" | "wma" => "🎵",
-        "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "bz2" | "zst" => "📦",
-        "exe" | "msi" | "bat" | "cmd" | "ps1" => "⚙",
-        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" => "📄",
-        _ => "🗋",
+    if let Some(g) = goto {
+        if g != t.path || t.mode == Mode::Search {
+            t.navigate(g, &ctx);
+        }
+        actions.push(Action::Activate);
     }
 }
-
 /// 本地時區偏移（秒）。Windows 用 GetTimeZoneInformation 太麻煩，改用環境變數 TZ 或預設 +8。
 pub fn local_offset_secs() -> i64 {
     static OFF: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
@@ -711,37 +1547,3 @@ pub fn local_offset_secs() -> i64 {
         }
     })
 }
-
-pub struct Pane {
-    pub tabs: Vec<Tab>,
-    pub active: usize,
-}
-
-impl Pane {
-    pub fn tab(&mut self) -> &mut Tab {
-        &mut self.tabs[self.active]
-    }
-    pub fn tab_ref(&self) -> &Tab {
-        &self.tabs[self.active]
-    }
-    pub fn new_tab(&mut self, path: PathBuf, ctx: &egui::Context, show_hidden: bool) {
-        self.tabs.push(Tab::new(path, ctx, show_hidden));
-        self.active = self.tabs.len() - 1;
-    }
-    pub fn close_tab(&mut self, i: usize) {
-        if self.tabs.len() > 1 {
-            self.tabs.remove(i);
-            if self.active >= self.tabs.len() || self.active > i {
-                self.active = self.active.saturating_sub(1).min(self.tabs.len() - 1);
-            }
-        }
-    }
-    pub fn refresh_dirs(&mut self, dirs: &[PathBuf], ctx: &egui::Context) {
-        for t in &mut self.tabs {
-            if t.mode == Mode::Dir && dirs.iter().any(|d| d == &t.path) {
-                t.reload(ctx);
-            }
-        }
-    }
-}
-

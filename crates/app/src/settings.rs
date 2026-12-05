@@ -1,0 +1,357 @@
+//! 使用者設定：外觀、版面、欄位、快捷鍵、分頁與上次路徑。存到 %APPDATA%\fastfm\settings.json。
+use eframe::egui::{Key, KeyboardShortcut, Modifiers};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ThemeMode {
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ViewMode {
+    Details,
+    List,
+    Grid,
+}
+
+impl ViewMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ViewMode::Details => "詳細資料",
+            ViewMode::List => "清單",
+            ViewMode::Grid => "大圖示",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Columns {
+    pub modified: bool,
+    pub kind: bool,
+    pub size: bool,
+    pub w_modified: f32,
+    pub w_kind: f32,
+    pub w_size: f32,
+    pub w_dir: f32,
+}
+
+impl Default for Columns {
+    fn default() -> Self {
+        Columns { modified: true, kind: true, size: true, w_modified: 150.0, w_kind: 90.0, w_size: 90.0, w_dir: 260.0 }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct TabState {
+    pub path: PathBuf,
+    pub view: ViewMode,
+}
+
+impl Default for TabState {
+    fn default() -> Self {
+        TabState { path: PathBuf::new(), view: ViewMode::Details }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct PaneState {
+    pub tabs: Vec<TabState>,
+    pub active: usize,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: ThemeMode,
+    pub accent: [u8; 3],
+    pub font_size: f32,
+    pub ui_scale: f32,
+    pub row_height: f32,
+    pub dual: bool,
+    pub split: f32,
+    pub show_nav: bool,
+    pub nav_width: f32,
+    pub show_preview: bool,
+    pub preview_width: f32,
+    pub default_view: ViewMode,
+    pub columns: Columns,
+    pub show_hidden: bool,
+    pub auto_refresh: bool,
+    pub show_button_text: bool,
+    pub pinned: Vec<PathBuf>,
+    pub panes: Vec<PaneState>,
+    pub active_pane: usize,
+    /// 指令 id → 快捷鍵文字（例如 "Ctrl+Shift+N"）；空字串＝停用
+    pub keys: BTreeMap<String, String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            theme: ThemeMode::System,
+            accent: [0, 103, 192],
+            font_size: 14.0,
+            ui_scale: 1.0,
+            row_height: 28.0,
+            dual: true,
+            split: 0.5,
+            show_nav: true,
+            nav_width: 210.0,
+            show_preview: true,
+            preview_width: 340.0,
+            default_view: ViewMode::Details,
+            columns: Columns::default(),
+            show_hidden: false,
+            auto_refresh: true,
+            show_button_text: true,
+            pinned: vec![],
+            panes: vec![],
+            active_pane: 0,
+            keys: BTreeMap::new(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn file() -> PathBuf {
+        let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")).unwrap_or_else(std::env::temp_dir)
+        });
+        base.join("fastfm").join("settings.json")
+    }
+    pub fn load() -> Settings {
+        std::fs::read_to_string(Self::file()).ok().and_then(|s| serde_json::from_str(&s).ok()).map(Self::sanitize).unwrap_or_default()
+    }
+    fn sanitize(mut s: Settings) -> Settings {
+        s.font_size = s.font_size.clamp(10.0, 24.0);
+        s.ui_scale = s.ui_scale.clamp(0.75, 2.0);
+        s.row_height = s.row_height.clamp(20.0, 44.0);
+        s.split = s.split.clamp(0.2, 0.8);
+        s.nav_width = s.nav_width.clamp(120.0, 500.0);
+        s.preview_width = s.preview_width.clamp(180.0, 900.0);
+        s
+    }
+    pub fn save(&self) -> Result<(), String> {
+        let f = Self::file();
+        if let Some(p) = f.parent() {
+            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
+        let tmp = f.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(self).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        std::fs::rename(tmp, f).map_err(|e| e.to_string())
+    }
+    pub fn shortcut(&self, c: Cmd) -> Option<KeyboardShortcut> {
+        match self.keys.get(c.id()) {
+            Some(s) => parse_shortcut(s),
+            None => parse_shortcut(c.default_key()),
+        }
+    }
+    pub fn shortcut_text(&self, c: Cmd) -> String {
+        self.keys.get(c.id()).cloned().unwrap_or_else(|| c.default_key().to_string())
+    }
+}
+
+/// 可自訂快捷鍵的指令
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Cmd {
+    NewTab,
+    CloseTab,
+    NextTab,
+    Search,
+    Address,
+    Rename,
+    Delete,
+    Copy,
+    Cut,
+    Paste,
+    SelectAll,
+    NewFolder,
+    Refresh,
+    Back,
+    Forward,
+    Up,
+    SwitchPane,
+    ToggleDual,
+    ToggleNav,
+    TogglePreview,
+    Settings,
+    ViewDetails,
+    ViewList,
+    ViewGrid,
+}
+
+impl Cmd {
+    pub const ALL: [Cmd; 24] = [
+        Cmd::NewTab,
+        Cmd::CloseTab,
+        Cmd::NextTab,
+        Cmd::Search,
+        Cmd::Address,
+        Cmd::Rename,
+        Cmd::Delete,
+        Cmd::Copy,
+        Cmd::Cut,
+        Cmd::Paste,
+        Cmd::SelectAll,
+        Cmd::NewFolder,
+        Cmd::Refresh,
+        Cmd::Back,
+        Cmd::Forward,
+        Cmd::Up,
+        Cmd::SwitchPane,
+        Cmd::ToggleDual,
+        Cmd::ToggleNav,
+        Cmd::TogglePreview,
+        Cmd::Settings,
+        Cmd::ViewDetails,
+        Cmd::ViewList,
+        Cmd::ViewGrid,
+    ];
+    pub fn id(&self) -> &'static str {
+        match self {
+            Cmd::NewTab => "new_tab",
+            Cmd::CloseTab => "close_tab",
+            Cmd::NextTab => "next_tab",
+            Cmd::Search => "search",
+            Cmd::Address => "address",
+            Cmd::Rename => "rename",
+            Cmd::Delete => "delete",
+            Cmd::Copy => "copy",
+            Cmd::Cut => "cut",
+            Cmd::Paste => "paste",
+            Cmd::SelectAll => "select_all",
+            Cmd::NewFolder => "new_folder",
+            Cmd::Refresh => "refresh",
+            Cmd::Back => "back",
+            Cmd::Forward => "forward",
+            Cmd::Up => "up",
+            Cmd::SwitchPane => "switch_pane",
+            Cmd::ToggleDual => "toggle_dual",
+            Cmd::ToggleNav => "toggle_nav",
+            Cmd::TogglePreview => "toggle_preview",
+            Cmd::Settings => "settings",
+            Cmd::ViewDetails => "view_details",
+            Cmd::ViewList => "view_list",
+            Cmd::ViewGrid => "view_grid",
+        }
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            Cmd::NewTab => "新分頁",
+            Cmd::CloseTab => "關閉分頁",
+            Cmd::NextTab => "下一個分頁",
+            Cmd::Search => "搜尋",
+            Cmd::Address => "編輯網址列",
+            Cmd::Rename => "重新命名",
+            Cmd::Delete => "移到資源回收筒",
+            Cmd::Copy => "複製",
+            Cmd::Cut => "剪下",
+            Cmd::Paste => "貼上",
+            Cmd::SelectAll => "全選",
+            Cmd::NewFolder => "新資料夾",
+            Cmd::Refresh => "重新整理",
+            Cmd::Back => "上一頁",
+            Cmd::Forward => "下一頁",
+            Cmd::Up => "上一層",
+            Cmd::SwitchPane => "切換左右窗格",
+            Cmd::ToggleDual => "單欄／雙欄",
+            Cmd::ToggleNav => "顯示／隱藏導覽窗",
+            Cmd::TogglePreview => "顯示／隱藏預覽窗",
+            Cmd::Settings => "設定",
+            Cmd::ViewDetails => "詳細資料檢視",
+            Cmd::ViewList => "清單檢視",
+            Cmd::ViewGrid => "大圖示檢視",
+        }
+    }
+    pub fn default_key(&self) -> &'static str {
+        match self {
+            Cmd::NewTab => "Ctrl+T",
+            Cmd::CloseTab => "Ctrl+W",
+            Cmd::NextTab => "Ctrl+Tab",
+            Cmd::Search => "Ctrl+F",
+            Cmd::Address => "Ctrl+L",
+            Cmd::Rename => "F2",
+            Cmd::Delete => "Delete",
+            Cmd::Copy => "Ctrl+C",
+            Cmd::Cut => "Ctrl+X",
+            Cmd::Paste => "Ctrl+V",
+            Cmd::SelectAll => "Ctrl+A",
+            Cmd::NewFolder => "Ctrl+Shift+N",
+            Cmd::Refresh => "F5",
+            Cmd::Back => "Alt+Left",
+            Cmd::Forward => "Alt+Right",
+            Cmd::Up => "Backspace",
+            Cmd::SwitchPane => "Tab",
+            Cmd::ToggleDual => "Ctrl+D",
+            Cmd::ToggleNav => "Ctrl+Shift+E",
+            Cmd::TogglePreview => "F3",
+            Cmd::Settings => "Ctrl+Comma",
+            Cmd::ViewDetails => "Ctrl+Shift+6",
+            Cmd::ViewList => "Ctrl+Shift+5",
+            Cmd::ViewGrid => "Ctrl+Shift+2",
+        }
+    }
+}
+
+pub fn parse_shortcut(s: &str) -> Option<KeyboardShortcut> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut m = Modifiers::NONE;
+    let mut key = None;
+    for part in s.split('+') {
+        match part.trim() {
+            "Ctrl" | "Control" => m.command = true,
+            "Shift" => m.shift = true,
+            "Alt" => m.alt = true,
+            k => key = Key::from_name(k),
+        }
+    }
+    if m.command {
+        m.ctrl = true;
+    }
+    key.map(|k| KeyboardShortcut::new(m, k))
+}
+
+pub fn format_shortcut(m: Modifiers, k: Key) -> String {
+    let mut s = String::new();
+    if m.ctrl || m.command {
+        s.push_str("Ctrl+");
+    }
+    if m.shift {
+        s.push_str("Shift+");
+    }
+    if m.alt {
+        s.push_str("Alt+");
+    }
+    s.push_str(k.name());
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shortcuts_roundtrip() {
+        for c in Cmd::ALL {
+            let sc = parse_shortcut(c.default_key()).unwrap_or_else(|| panic!("{}", c.default_key()));
+            assert_eq!(format_shortcut(sc.modifiers, sc.logical_key), c.default_key(), "{:?}", c);
+        }
+        let s = Settings::default();
+        let j = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&j).unwrap();
+        assert_eq!(back, s);
+        // 舊版或不完整的設定檔也能讀
+        let partial: Settings = serde_json::from_str(r#"{"dual":false}"#).unwrap();
+        assert!(!partial.dual);
+        assert_eq!(partial.row_height, 28.0);
+    }
+}
