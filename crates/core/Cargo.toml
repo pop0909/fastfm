@@ -1,0 +1,15 @@
+[package]
+name = "fastfm-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ignore = "0.4"
+rayon = "1"
+regex = "1"
+blake3 = "1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+trash = "5"
+
+[dev-dependencies]
+tempfile = "3"

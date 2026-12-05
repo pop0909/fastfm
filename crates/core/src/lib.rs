@@ -1,0 +1,9 @@
+//! fastfm 核心邏輯（與 GUI 分離，可在 Linux 上單元測試）。
+pub mod util;
+pub mod listing;
+pub mod search;
+pub mod rename;
+pub mod dupes;
+pub mod space;
+pub mod fsops;
+pub mod index;
