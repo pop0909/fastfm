@@ -6,7 +6,6 @@ pub mod rename;
 pub mod dupes;
 pub mod space;
 pub mod fsops;
-pub mod index;
 pub mod encoding;
 pub mod filter;
 pub mod content;

@@ -167,6 +167,63 @@ pub fn content_search_stream(
     })
 }
 
+/// 用索引列出的檔案清單做內容搜尋（不用再逐層走訪）。
+pub fn content_search_entries(
+    ents: Vec<Entry>,
+    q: &ContentQuery,
+    cancel: &AtomicBool,
+    max_results: u64,
+    sink: &(dyn Fn(Vec<Entry>) + Sync),
+) -> Result<SearchStats, String> {
+    use rayon::prelude::*;
+    let needle = Needle::new(q)?;
+    let t0 = Instant::now();
+    let scanned = AtomicU64::new(0);
+    let matched = AtomicU64::new(0);
+    let pending: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+    let last_flush = Mutex::new(Instant::now());
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
+    let run = || {
+        ents.into_par_iter().for_each(|e| {
+            if cancel.load(Ordering::Relaxed) || matched.load(Ordering::Relaxed) >= max_results {
+                return;
+            }
+            if e.is_dir || e.size == 0 || e.size > q.max_file_size {
+                return;
+            }
+            scanned.fetch_add(1, Ordering::Relaxed);
+            let Ok(mut f) = std::fs::File::open(&e.path) else { return };
+            let mut head = vec![0u8; 8192.min(e.size as usize)];
+            if f.read_exact(&mut head).is_err() || crate::encoding::looks_binary(&head) {
+                return;
+            }
+            let mut data = head;
+            if f.take(q.max_file_size).read_to_end(&mut data).is_err() {
+                return;
+            }
+            if needle.file_matches(&data) {
+                matched.fetch_add(1, Ordering::Relaxed);
+                let mut p = pending.lock().unwrap();
+                p.push(e);
+                let mut lf = last_flush.lock().unwrap();
+                if lf.elapsed() > Duration::from_millis(80) {
+                    *lf = Instant::now();
+                    sink(std::mem::take(&mut *p));
+                }
+            }
+        })
+    };
+    match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+        Ok(pool) => pool.install(run),
+        Err(_) => run(),
+    }
+    let rest = std::mem::take(&mut *pending.lock().unwrap());
+    if !rest.is_empty() {
+        sink(rest);
+    }
+    Ok(SearchStats { scanned: scanned.load(Ordering::Relaxed), matched: matched.load(Ordering::Relaxed), elapsed: t0.elapsed() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,6 +238,32 @@ mod tests {
         v.sort();
         v
     }
+    #[test]
+    fn content_search_with_index_file_list() {
+        use crate::fsindex::Index;
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        std::fs::create_dir_all(r.join("sub")).unwrap();
+        std::fs::write(r.join("sub/a.txt"), "會議記錄：吳先生 hello").unwrap();
+        std::fs::write(r.join("b.md"), "nothing here").unwrap();
+        std::fs::write(r.join("c.rs"), "fn hello() {}").unwrap();
+        let (k, c) = (AtomicBool::new(false), AtomicU64::new(0));
+        let opts = crate::walk::WalkOpts { excludes: &[], cancel: &k, counter: &c, threads: 2, meta: true };
+        let idx = Index::build(&[r.to_path_buf()], &opts, &|_| {});
+        let run = |needle: &str, f: &EntryFilter| -> Vec<String> {
+            let files = idx.list_files(Some(r), f, 1000, &k).unwrap().ents;
+            let out = Mutex::new(Vec::new());
+            content_search_entries(files, &ContentQuery::new(needle), &k, 100, &|b: Vec<Entry>| out.lock().unwrap().extend(b.into_iter().map(|e| e.name().into_owned()))).unwrap();
+            let mut v = out.into_inner().unwrap();
+            v.sort();
+            v
+        };
+        assert_eq!(run("HELLO", &EntryFilter::default()), vec!["a.txt", "c.rs"]);
+        assert_eq!(run("吳先生", &EntryFilter::default()), vec!["a.txt"]);
+        let f = EntryFilter { kind: Some(crate::filter::KindCat::Code), ..Default::default() };
+        assert_eq!(run("hello", &f), vec!["c.rs"]);
+    }
+
     #[test]
     fn content_search() {
         let d = tempfile::tempdir().unwrap();
