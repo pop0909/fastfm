@@ -541,3 +541,66 @@ fn drag_onto_pinned_nav_folder_and_external_drop() {
     assert!(d.path().join("外部檔案.txt").exists(), "外部拖入應複製到滑鼠下的窗格");
     assert!(src.exists());
 }
+
+#[test]
+fn side_buttons_back_and_forward_in_both_panes() {
+    // Extra1＝上一頁、Extra2＝下一頁；作用在游標所在的窗格，且不可改變選取。
+    let d = data();
+    let mut h = H::new(d.path(), d.path());
+    for pi in 0..2 {
+        h.click(&format!("p{}.item.aaa_dir", pi));
+        h.dclick(&format!("p{}.item.aaa_dir", pi));
+        h.settle();
+        assert_eq!(h.tab(pi).path, d.path().join("aaa_dir"), "窗格 {} 應已進入子資料夾", pi);
+        h.app.active = 1 - pi; // 作用中窗格故意設成另一側
+        let pos = h.rect(&format!("p{}.item.inner.txt", pi)).center();
+        h.t += 0.5;
+        h.frame(vec![Event::PointerMoved(pos)]);
+        let before_sel = h.selected_names(pi);
+        h.click_at(pos, PointerButton::Extra1);
+        h.settle();
+        assert_eq!(h.tab(pi).path, d.path(), "窗格 {} 後側鍵應上一頁", pi);
+        assert_eq!(h.app.active, pi, "側鍵應把作用窗格切到游標所在側");
+        assert!(egui::DragAndDrop::payload::<DragPayload>(&h.ctx).is_none(), "側鍵不應開始拖放");
+        assert!(h.app.confirm.is_none());
+        assert!(testhook::get("menu.開啟").is_none(), "側鍵不應打開右鍵選單");
+
+        // 前側鍵回到子資料夾；游標仍在該窗格
+        let pos = h.rect(&format!("p{}.bg", pi)).center();
+        h.frame(vec![Event::PointerMoved(pos)]);
+        h.click_at(pos, PointerButton::Extra2);
+        h.settle();
+        assert_eq!(h.tab(pi).path, d.path().join("aaa_dir"), "窗格 {} 前側鍵應下一頁", pi);
+        let _ = before_sel;
+    }
+
+    // 游標不在窗格上（工具列）→ 作用在目前作用中的窗格
+    h.app.active = 0;
+    assert_eq!(h.tab(0).path, d.path().join("aaa_dir"));
+    let bar = h.rect("cmd.settings");
+    h.frame(vec![Event::PointerMoved(bar.center())]);
+    h.click_at(bar.center(), PointerButton::Extra1);
+    h.settle();
+    assert_eq!(h.tab(0).path, d.path(), "游標在工具列時，後側鍵應作用於目前窗格");
+    assert_eq!(h.tab(1).path, d.path().join("aaa_dir"), "另一側不應被帶動");
+    h.click_at(bar.center(), PointerButton::Extra2);
+    h.settle();
+    assert_eq!(h.tab(0).path, d.path().join("aaa_dir"), "游標在工具列時，前側鍵應下一頁");
+
+    // 停用後側鍵後按 Extra1 不應上一頁
+    h.app.s.keys.insert("mouse_back".into(), String::new());
+    let pos = h.rect("p0.bg").center();
+    h.frame(vec![Event::PointerMoved(pos)]);
+    h.click_at(pos, PointerButton::Extra1);
+    h.settle();
+    assert_eq!(h.tab(0).path, d.path().join("aaa_dir"), "停用後側鍵後不應上一頁");
+
+    // 還原預設後，沒有歷史時側鍵不得改變選取
+    h.app.s.keys.remove("mouse_back");
+    h.click("p0.item.inner.txt");
+    assert_eq!(h.selected_names(0), vec!["inner.txt"]);
+    let pos = h.rect("p0.item.inner.txt").center();
+    h.click_at(pos, PointerButton::Extra2); // 已在最前，下一頁應無動作
+    assert_eq!(h.tab(0).path, d.path().join("aaa_dir"));
+    assert_eq!(h.selected_names(0), vec!["inner.txt"], "沒有下一頁時側鍵不應改變選取");
+}

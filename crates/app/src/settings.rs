@@ -1,5 +1,5 @@
 //! 使用者設定：外觀、版面、欄位、快捷鍵、分頁與上次路徑。存到 %APPDATA%\fastfm\settings.json。
-use eframe::egui::{Key, KeyboardShortcut, Modifiers};
+use eframe::egui::{Key, KeyboardShortcut, Modifiers, PointerButton};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -148,9 +148,15 @@ impl Settings {
         std::fs::rename(tmp, f).map_err(|e| e.to_string())
     }
     pub fn shortcut(&self, c: Cmd) -> Option<KeyboardShortcut> {
+        match self.binding(c) {
+            Some(Binding::Key(k)) => Some(k),
+            _ => None,
+        }
+    }
+    pub fn binding(&self, c: Cmd) -> Option<Binding> {
         match self.keys.get(c.id()) {
-            Some(s) => parse_shortcut(s),
-            None => parse_shortcut(c.default_key()),
+            Some(s) => parse_binding(s),
+            None => parse_binding(c.default_key()),
         }
     }
     pub fn shortcut_text(&self, c: Cmd) -> String {
@@ -176,6 +182,8 @@ pub enum Cmd {
     Refresh,
     Back,
     Forward,
+    MouseBack,
+    MouseForward,
     Up,
     SwitchPane,
     ToggleDual,
@@ -188,7 +196,7 @@ pub enum Cmd {
 }
 
 impl Cmd {
-    pub const ALL: [Cmd; 24] = [
+    pub const ALL: [Cmd; 26] = [
         Cmd::NewTab,
         Cmd::CloseTab,
         Cmd::NextTab,
@@ -204,6 +212,8 @@ impl Cmd {
         Cmd::Refresh,
         Cmd::Back,
         Cmd::Forward,
+        Cmd::MouseBack,
+        Cmd::MouseForward,
         Cmd::Up,
         Cmd::SwitchPane,
         Cmd::ToggleDual,
@@ -231,6 +241,8 @@ impl Cmd {
             Cmd::Refresh => "refresh",
             Cmd::Back => "back",
             Cmd::Forward => "forward",
+            Cmd::MouseBack => "mouse_back",
+            Cmd::MouseForward => "mouse_forward",
             Cmd::Up => "up",
             Cmd::SwitchPane => "switch_pane",
             Cmd::ToggleDual => "toggle_dual",
@@ -259,6 +271,8 @@ impl Cmd {
             Cmd::Refresh => "重新整理",
             Cmd::Back => "上一頁",
             Cmd::Forward => "下一頁",
+            Cmd::MouseBack => "滑鼠後側鍵（上一頁）",
+            Cmd::MouseForward => "滑鼠前側鍵（下一頁）",
             Cmd::Up => "上一層",
             Cmd::SwitchPane => "切換左右窗格",
             Cmd::ToggleDual => "單欄／雙欄",
@@ -287,6 +301,8 @@ impl Cmd {
             Cmd::Refresh => "F5",
             Cmd::Back => "Alt+Left",
             Cmd::Forward => "Alt+Right",
+            Cmd::MouseBack => "後側鍵",
+            Cmd::MouseForward => "前側鍵",
             Cmd::Up => "Backspace",
             Cmd::SwitchPane => "Tab",
             Cmd::ToggleDual => "Ctrl+D",
@@ -336,15 +352,52 @@ pub fn format_shortcut(m: Modifiers, k: Key) -> String {
     s
 }
 
+/// 快捷鍵可以是鍵盤組合，也可以是滑鼠側鍵。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Binding {
+    Key(KeyboardShortcut),
+    Pointer(PointerButton),
+}
+
+pub fn parse_binding(s: &str) -> Option<Binding> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let btn = match s {
+        "後側鍵" | "側鍵後" | "Mouse4" | "Extra1" | "XButton1" => Some(PointerButton::Extra1),
+        "前側鍵" | "側鍵前" | "Mouse5" | "Extra2" | "XButton2" => Some(PointerButton::Extra2),
+        _ => None,
+    };
+    if let Some(b) = btn {
+        return Some(Binding::Pointer(b));
+    }
+    parse_shortcut(s).map(Binding::Key)
+}
+
+pub fn format_binding(b: Binding) -> String {
+    match b {
+        Binding::Key(k) => format_shortcut(k.modifiers, k.logical_key),
+        Binding::Pointer(PointerButton::Extra1) => "後側鍵".into(),
+        Binding::Pointer(PointerButton::Extra2) => "前側鍵".into(),
+        Binding::Pointer(PointerButton::Middle) => "中鍵".into(),
+        Binding::Pointer(PointerButton::Primary) => "左鍵".into(),
+        Binding::Pointer(PointerButton::Secondary) => "右鍵".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn shortcuts_roundtrip() {
         for c in Cmd::ALL {
-            let sc = parse_shortcut(c.default_key()).unwrap_or_else(|| panic!("{}", c.default_key()));
-            assert_eq!(format_shortcut(sc.modifiers, sc.logical_key), c.default_key(), "{:?}", c);
+            let b = parse_binding(c.default_key()).unwrap_or_else(|| panic!("{}", c.default_key()));
+            assert_eq!(format_binding(b), c.default_key(), "{:?}", c);
         }
+        assert_eq!(parse_binding("Mouse4"), Some(Binding::Pointer(PointerButton::Extra1)));
+        assert_eq!(parse_binding("XButton2"), Some(Binding::Pointer(PointerButton::Extra2)));
+        assert_eq!(format_binding(Binding::Pointer(PointerButton::Extra1)), "後側鍵");
         let s = Settings::default();
         let j = serde_json::to_string(&s).unwrap();
         let back: Settings = serde_json::from_str(&j).unwrap();

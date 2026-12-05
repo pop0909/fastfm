@@ -2,13 +2,13 @@ use crate::nav::{nav_ui, NavItems, NavReq};
 use crate::pane::{Action, DragPayload, ListCtx, Mode, Pane, Tab};
 use crate::platform;
 use crate::preview::Preview;
-use crate::settings::{format_shortcut, Cmd, PaneState, Settings, TabState, ThemeMode, ViewMode};
+use crate::settings::{format_binding, format_shortcut, Binding, Cmd, PaneState, Settings, TabState, ThemeMode, ViewMode};
 use crate::testhook::rec;
 use crate::theme;
 use crate::thumbs::Thumbs;
 use crate::tools::{DupesTool, IndexJob, RenameTool, SpaceTool, ToolReq};
 use crate::Args;
-use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, Vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke, Vec2};
 use egui_phosphor::regular as ph;
 use fastfm_core::fsops;
 use fastfm_core::index::FileIndex;
@@ -70,6 +70,8 @@ pub struct App {
     exit_at: Option<Instant>,
     ctrl_v_was_down: bool,
     tab_switch: bool,
+    /// raw_hook 攔截到的側鍵（Extra1＝後、Extra2＝前），本幀稍後處理
+    mouse_nav: Option<PointerButton>,
     focus_search: Option<usize>,
     watcher: Option<notify::RecommendedWatcher>,
     watch_rx: Option<mpsc::Receiver<PathBuf>>,
@@ -169,6 +171,7 @@ impl App {
             exit_at: None,
             ctrl_v_was_down: false,
             tab_switch: false,
+            mouse_nav: None,
             focus_search: None,
             watcher: None,
             watch_rx: None,
@@ -496,6 +499,19 @@ impl App {
         }
     }
 
+    /// 游標所在的窗格；不在任一窗格上時用目前作用中的窗格
+    fn pointer_pane(&self, ctx: &egui::Context) -> usize {
+        if let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) {
+            if self.s.dual && self.pane_rects[1].contains(pos) {
+                return 1;
+            }
+            if self.pane_rects[0].contains(pos) {
+                return 0;
+            }
+        }
+        self.active
+    }
+
     pub fn run_cmd(&mut self, c: Cmd, ctx: &egui::Context, actions: &mut Vec<(usize, Action)>) {
         let pi = self.active;
         match c {
@@ -526,8 +542,18 @@ impl App {
             Cmd::SelectAll => self.tab().select_all(),
             Cmd::NewFolder => actions.push((pi, Action::NewFolder)),
             Cmd::Refresh => self.tab().reload(ctx),
-            Cmd::Back => self.tab().go_back(ctx),
-            Cmd::Forward => self.tab().go_fwd(ctx),
+            Cmd::Back | Cmd::MouseBack => {
+                if matches!(c, Cmd::MouseBack) {
+                    self.active = self.pointer_pane(ctx);
+                }
+                self.tab().go_back(ctx);
+            }
+            Cmd::Forward | Cmd::MouseForward => {
+                if matches!(c, Cmd::MouseForward) {
+                    self.active = self.pointer_pane(ctx);
+                }
+                self.tab().go_fwd(ctx);
+            }
             Cmd::Up => self.tab().go_up(ctx),
             Cmd::SwitchPane => self.tab_switch = true,
             Cmd::ToggleDual => self.s.dual = !self.s.dual,
@@ -544,6 +570,7 @@ impl App {
         let chord = platform::ctrl_v_down();
         let chord_edge = chord && !self.ctrl_v_was_down;
         self.ctrl_v_was_down = chord;
+        let mouse = self.mouse_nav.take();
         if self.confirm.is_some() || self.capture.is_some() {
             return;
         }
@@ -554,6 +581,16 @@ impl App {
         cmds.sort_by_key(|(_, k)| std::cmp::Reverse(weight(k.modifiers)));
         let global = [Cmd::NewTab, Cmd::CloseTab, Cmd::NextTab, Cmd::Search, Cmd::Address, Cmd::ToggleDual, Cmd::ToggleNav, Cmd::TogglePreview, Cmd::Settings, Cmd::Refresh];
         let mut fired: Vec<Cmd> = vec![];
+        if let Some(btn) = mouse {
+            for c in Cmd::ALL {
+                if let Some(Binding::Pointer(b)) = self.s.binding(c) {
+                    if b == btn {
+                        fired.push(c);
+                        crate::log(&format!("side-button {:?} -> {:?}", btn, c.id()));
+                    }
+                }
+            }
+        }
         for (c, k) in cmds {
             if typing && !global.contains(&c) {
                 continue;
@@ -746,6 +783,18 @@ impl App {
 
     /// raw_input_hook：Tab 切窗格、設定快捷鍵時擷取按鍵
     pub fn raw_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // Windows：WM_XBUTTON1/2 → winit MouseButton::Back/Forward → egui Extra1/Extra2
+        // 先抽掉側鍵事件，避免 egui 把它當成選取、框選、拖放或右鍵選單。
+        let mut side = None;
+        raw.events.retain(|e| match e {
+            egui::Event::PointerButton { button: b @ (PointerButton::Extra1 | PointerButton::Extra2), pressed: true, .. } => {
+                side = Some(*b);
+                false
+            }
+            egui::Event::PointerButton { button: PointerButton::Extra1 | PointerButton::Extra2, .. } => false,
+            _ => true,
+        });
+
         if let Some(c) = self.capture {
             let mut got = None;
             raw.events.retain(|e| match e {
@@ -756,6 +805,11 @@ impl App {
                 egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => false,
                 _ => true,
             });
+            if let Some(b) = side {
+                self.s.keys.insert(c.id().to_string(), format_binding(Binding::Pointer(b)));
+                self.capture = None;
+                return;
+            }
             if let Some((k, m)) = got {
                 if k == Key::Escape && m.is_none() {
                     self.capture = None;
@@ -765,6 +819,11 @@ impl App {
                 }
             }
             return;
+        }
+        if self.confirm.is_none() {
+            if let Some(b) = side {
+                self.mouse_nav = Some(b);
+            }
         }
         if ctx.wants_keyboard_input() || self.confirm.is_some() {
             return;
@@ -1487,10 +1546,12 @@ impl App {
                 ui.weak("刪除一律送到資源回收筒，並會先詢問確認。");
                 h(ui, "拖放");
                 ui.label("拖曳到另一個窗格或資料夾：同一磁碟預設移動、跨磁碟預設複製；按住 Ctrl＝複製、Shift＝移動。");
+                h(ui, "滑鼠側鍵");
+                ui.label("後側鍵＝上一頁、前側鍵＝下一頁，作用在游標所在的窗格（不在窗格上時用目前窗格）。可在「快捷鍵」頁改綁或停用。");
             }
             SettingsPage::Keys => {
                 h(ui, "快捷鍵");
-                ui.weak("點按鈕後按下新的按鍵組合；Esc 取消。");
+                ui.weak("點按鈕後按下新的按鍵組合或滑鼠側鍵；Esc 取消。");
                 let mut counts: HashMap<String, usize> = HashMap::new();
                 for c in Cmd::ALL {
                     let t = self.s.shortcut_text(c);
