@@ -232,7 +232,7 @@ enum WinReq {
 pub fn app_icon() -> Arc<egui::IconData> {
     static ICON: std::sync::OnceLock<Arc<egui::IconData>> = std::sync::OnceLock::new();
     ICON.get_or_init(|| {
-        let img = image::load_from_memory_with_format(include_bytes!("../assets/icon64.png"), image::ImageFormat::Png).expect("內嵌圖示").into_rgba8();
+        let img = image::load_from_memory_with_format(include_bytes!("../assets/icon48.png"), image::ImageFormat::Png).expect("內嵌圖示").into_rgba8();
         let (width, height) = img.dimensions();
         Arc::new(egui::IconData { rgba: img.into_raw(), width, height })
     })
@@ -3463,11 +3463,13 @@ mod icon_tests {
     #[test]
     fn app_icon_is_decoded_and_shared() {
         let a = super::app_icon();
-        assert_eq!((a.width, a.height), (64, 64));
-        assert_eq!(a.rgba.len(), 64 * 64 * 4);
-        // 圓角外透明、中心不透明
+        assert_eq!((a.width, a.height), (48, 48));
+        assert_eq!(a.rgba.len(), 48 * 48 * 4);
+        // 圓角外透明、底是純黑、F 是白色
         assert_eq!(a.rgba[3], 0);
-        assert_eq!(a.rgba[(32 * 64 + 32) * 4 + 3], 255);
+        let px = |x: usize, y: usize| &a.rgba[(y * 48 + x) * 4..(y * 48 + x) * 4 + 4];
+        assert_eq!(px(4, 24), &[0, 0, 0, 255]);
+        assert!((0..48).any(|y| (0..48).any(|x| px(x, y)[0] > 240 && px(x, y)[1] > 230 && px(x, y)[3] == 255)), "要有白色的 F");
         assert!(std::sync::Arc::ptr_eq(&a, &super::app_icon()), "所有視窗用同一份");
         // exe 內嵌的 .ico 存在且含 16／32／256
         let ico = include_bytes!("../assets/fastfm.ico");

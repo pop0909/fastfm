@@ -135,9 +135,9 @@ def cand2(n):
     return img.resize((n, n), Image.LANCZOS)
 
 # ───── 候選 3：Sedgwick Ave（麥克筆塗鴉）的 F，暖白，紫黑底＋桃紅一抹底線 ─────
-def cand3(n):
+def cand3(n, small=None):
     S = n * SS
-    small = n <= 32
+    small = n <= 32 if small is None else small
     img, clip = base(S, BLACK, BLACK)
     if not small:
         sw = Image.new("L", (S, S), 0)
