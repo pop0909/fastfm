@@ -3,6 +3,8 @@ mod app;
 mod fonts;
 mod nav;
 mod pane;
+mod pathx;
+mod media;
 mod platform;
 mod preview;
 mod settings;

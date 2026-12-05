@@ -5,6 +5,7 @@ use crate::testhook;
 use egui::{Event, PointerButton, Pos2, RawInput, Rect};
 use std::path::Path;
 use std::sync::Mutex;
+use fastfm_core::filter::KindCat;
 
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -46,7 +47,10 @@ impl H {
     fn settle(&mut self) {
         for _ in 0..300 {
             self.frame(vec![]);
-            let busy = self.app.panes.iter().any(|p| p.tabs.iter().any(|t| t.loading)) || self.app.ops_rx.is_some();
+            if self.app.conflict_pending() {
+                break;
+            }
+            let busy = self.app.panes.iter().any(|p| p.tabs.iter().any(|t| t.loading)) || self.app.ops_rx.is_some() || (self.app.job_running() && !self.app.job_start_paused);
             if !busy {
                 break;
             }
@@ -115,6 +119,41 @@ impl H {
         let m = self.mods;
         self.frame(vec![Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: m }, Event::Key { key: k, physical_key: None, pressed: false, repeat: false, modifiers: m }]);
         self.frame(vec![]);
+    }
+    fn external_drop(&mut self, target: &str, src: &Path, mods: Modifiers) {
+        let bg = self.rect(target);
+        self.frame(vec![Event::PointerMoved(bg.center())]);
+        self.t += 0.05;
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1400.0, 1300.0))),
+            time: Some(self.t),
+            modifiers: mods,
+            dropped_files: vec![egui::DroppedFile { path: Some(src.to_path_buf()), ..Default::default() }],
+            ..Default::default()
+        };
+        let app = &mut self.app;
+        let _ = self.ctx.run(raw, |ctx| app.ui(ctx));
+        self.settle();
+    }
+    fn keym(&mut self, m: Modifiers, k: Key) {
+        let old = self.mods;
+        self.mods = m;
+        self.key(k);
+        self.mods = old;
+    }
+    fn typ(&mut self, text: &str) {
+        self.frame(vec![Event::Text(text.to_string())]);
+        self.frame(vec![]);
+    }
+    fn wheel(&mut self, p: Pos2, dy: f32, m: Modifiers) {
+        let old = self.mods;
+        self.mods = m;
+        self.frame(vec![Event::PointerMoved(p)]);
+        self.frame(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, dy), modifiers: m }]);
+        for _ in 0..20 {
+            self.frame(vec![]);
+        }
+        self.mods = old;
     }
     fn tab(&self, pi: usize) -> &Tab {
         self.app.panes[pi].tab()
@@ -521,25 +560,30 @@ fn drag_onto_pinned_nav_folder_and_external_drop() {
     h.mods = Modifiers::NONE;
     h.settle();
     assert!(d.path().join("bbb_dir").join("file13.txt").exists(), "拖到導覽窗格的釘選資料夾應複製進去");
-    // 從外部（檔案總管）拖進來：一律複製
+    // 從外部（檔案總管）拖進來：Ctrl＝複製
     let ext = tempfile::tempdir().unwrap();
     let src = ext.path().join("外部檔案.txt");
     std::fs::write(&src, "x").unwrap();
-    let bg = h.rect("p1.bg");
-    let mut raw_files = vec![egui::DroppedFile { path: Some(src.clone()), ..Default::default() }];
-    h.frame(vec![Event::PointerMoved(bg.center())]);
-    h.t += 0.05;
-    let raw = RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1400.0, 1300.0))),
-        time: Some(h.t),
-        dropped_files: std::mem::take(&mut raw_files),
-        ..Default::default()
-    };
-    let app = &mut h.app;
-    let _ = h.ctx.run(raw, |ctx| app.ui(ctx));
+    h.external_drop("p1.bg", &src, Modifiers::CTRL | Modifiers::COMMAND);
+    assert!(d.path().join("外部檔案.txt").exists(), "外部拖入應放到滑鼠下的窗格");
+    assert!(src.exists(), "按 Ctrl 拖入應為複製");
+    // 不按修飾鍵＋同一磁碟＝移動（和檔案總管相同）
+    let src2 = ext.path().join("外部2.txt");
+    std::fs::write(&src2, "y").unwrap();
+    h.external_drop("p1.bg", &src2, Modifiers::NONE);
+    assert!(d.path().join("外部2.txt").exists());
+    assert!(!src2.exists(), "同磁碟預設移動");
+    // Shift＝移動
+    let src3 = ext.path().join("外部3.txt");
+    std::fs::write(&src3, "z").unwrap();
+    h.external_drop("p0.bg", &src3, Modifiers::SHIFT);
+    assert!(d.path().join("外部3.txt").exists() && !src3.exists());
+    // 外部拖入的移動也能復原
+    h.mods = Modifiers::CTRL | Modifiers::COMMAND;
+    h.key(Key::Z);
+    h.mods = Modifiers::NONE;
     h.settle();
-    assert!(d.path().join("外部檔案.txt").exists(), "外部拖入應複製到滑鼠下的窗格");
-    assert!(src.exists());
+    assert!(src3.exists(), "Ctrl+Z 復原外部拖入的移動");
 }
 
 #[test]
@@ -603,4 +647,467 @@ fn side_buttons_back_and_forward_in_both_panes() {
     h.click_at(pos, PointerButton::Extra2); // 已在最前，下一頁應無動作
     assert_eq!(h.tab(0).path, d.path().join("aaa_dir"));
     assert_eq!(h.selected_names(0), vec!["inner.txt"], "沒有下一頁時側鍵不應改變選取");
+}
+
+// ───────────── 「完善」回合新增的互動 ─────────────
+
+const CTRL: Modifiers = Modifiers { alt: false, ctrl: true, shift: false, mac_cmd: false, command: true };
+const CTRL_SHIFT: Modifiers = Modifiers { alt: false, ctrl: true, shift: true, mac_cmd: false, command: true };
+
+fn many(n: usize) -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    for i in 0..n {
+        std::fs::write(d.path().join(format!("f{:03}.txt", i)), "x").unwrap();
+    }
+    d
+}
+
+#[test]
+fn list_view_is_column_major_with_horizontal_scroll() {
+    let d = many(300);
+    let mut h = H::new(d.path(), d.path());
+    h.click("status.list");
+    h.settle();
+    assert_eq!(h.tab(0).view_mode, ViewMode::List);
+    let r0 = h.rect("p0.item.f000.txt");
+    let r1 = h.rect("p0.item.f001.txt");
+    assert_eq!(r0.left(), r1.left(), "清單檢視應直向排列：第二項在第一項正下方");
+    assert!(r1.top() > r0.top());
+    let rows = h.tab(0).per_line;
+    assert!(rows > 5 && rows < 300, "每欄 {} 列", rows);
+    let rn = h.rect(&format!("p0.item.f{:03}.txt", rows));
+    assert!(rn.left() > r0.left() && (rn.top() - r0.top()).abs() < 1.0, "下一欄從頂端開始");
+    // 鍵盤：下＝下一項、右＝跳一欄
+    h.click("p0.item.f000.txt");
+    h.key(Key::ArrowDown);
+    assert_eq!(h.tab(0).cursor, Some(1));
+    h.key(Key::ArrowRight);
+    assert_eq!(h.tab(0).cursor, Some(1 + rows));
+    h.key(Key::ArrowLeft);
+    assert_eq!(h.tab(0).cursor, Some(1));
+    // 一般滾輪＝水平捲動
+    let before = h.rect("p0.item.f001.txt").left();
+    let bg = h.rect("p0.bg");
+    h.wheel(bg.center(), -300.0, Modifiers::NONE);
+    let after = testhook::get("p0.item.f001.txt").map(|r| r.left()).unwrap_or(f32::NEG_INFINITY);
+    assert!(after < before, "滾輪應往右捲動 {} -> {}", before, after);
+    // 框選在直向排列下也正確
+    h.key(Key::Home);
+    let a = h.rect("p0.item.f000.txt");
+    let c = h.rect("p0.item.f002.txt");
+    h.drag(Pos2::new(a.right() - 10.0, a.top() + 2.0), Pos2::new(c.right() - 12.0, c.center().y));
+    assert_eq!(h.selected_names(0), vec!["f000.txt", "f001.txt", "f002.txt"]);
+}
+
+#[test]
+fn tabs_drag_reorder_move_to_other_pane_ctrl_tab_and_reopen() {
+    let d = data();
+    let mut h = H::new(d.path(), d.path());
+    h.click("p0.newtab");
+    h.dclick("p0.item.aaa_dir");
+    h.settle();
+    assert_eq!(h.app.panes[0].tabs.len(), 2);
+    assert!(h.app.panes[0].tabs[1].path.ends_with("aaa_dir"));
+    // 拖曳第二個分頁到最前面
+    let t0 = h.rect("p0.tab.0");
+    let t1 = h.rect("p0.tab.1");
+    h.drag(t1.center(), Pos2::new(t0.left() + 5.0, t0.center().y));
+    h.settle();
+    assert!(h.app.panes[0].tabs[0].path.ends_with("aaa_dir"), "分頁應換到最前面");
+    assert_eq!(h.app.panes[0].active, 0);
+    // 拖到右側窗格
+    let t0 = h.rect("p0.tab.0");
+    let target = h.rect("p1.bg").center();
+    h.drag(t0.center(), target);
+    h.settle();
+    assert_eq!(h.app.panes[0].tabs.len(), 1);
+    assert_eq!(h.app.panes[1].tabs.len(), 2);
+    assert!(h.app.panes[1].tab().path.ends_with("aaa_dir"));
+    assert_eq!(h.app.active, 1);
+    // 最後一個分頁不能拖走
+    let t0 = h.rect("p0.tab.0");
+    h.drag(t0.center(), h.rect("p1.bg").center());
+    h.settle();
+    assert_eq!(h.app.panes[0].tabs.len(), 1, "窗格至少保留一個分頁");
+    // Ctrl+Tab／Ctrl+Shift+Tab
+    h.click("p1.item.inner.txt");
+    assert_eq!(h.app.panes[1].active, 1);
+    h.keym(CTRL, Key::Tab);
+    assert_eq!(h.app.panes[1].active, 0);
+    h.keym(CTRL_SHIFT, Key::Tab);
+    assert_eq!(h.app.panes[1].active, 1);
+    // Ctrl+W 關閉、Ctrl+Shift+T 重新開啟
+    h.keym(CTRL, Key::W);
+    assert_eq!(h.app.panes[1].tabs.len(), 1);
+    h.keym(CTRL_SHIFT, Key::T);
+    h.settle();
+    assert_eq!(h.app.panes[1].tabs.len(), 2);
+    assert!(h.app.panes[1].tab().path.ends_with("aaa_dir"), "重新開啟剛關閉的分頁");
+}
+
+#[test]
+fn address_bar_autocomplete_with_keys_click_and_env_vars() {
+    let d = data();
+    std::fs::create_dir(d.path().join("aab_other")).unwrap();
+    let mut h = H::new(d.path(), d.path());
+    h.click("p0.item.file01.txt");
+    h.keym(CTRL, Key::L);
+    assert!(h.tab(0).editing_addr);
+    let base = format!("{}{}", d.path().display(), std::path::MAIN_SEPARATOR);
+    h.typ(&format!("{}aa", base));
+    assert_eq!(h.tab(0).addr_sugg, vec!["aaa_dir", "aab_other"]);
+    h.key(Key::ArrowDown);
+    h.key(Key::ArrowDown);
+    assert_eq!(h.tab(0).addr_sel, Some(1));
+    h.key(Key::Tab);
+    assert!(h.tab(0).editing_addr, "Tab 補全後仍在編輯");
+    assert!(h.tab(0).addr.ends_with(&format!("aab_other{}", std::path::MAIN_SEPARATOR)), "{}", h.tab(0).addr);
+    h.key(Key::Enter);
+    h.settle();
+    assert!(h.tab(0).path.ends_with("aab_other"));
+    // 用滑鼠點建議
+    h.keym(CTRL, Key::L);
+    h.typ(&format!("{}bb", base));
+    assert_eq!(h.tab(0).addr_sugg, vec!["bbb_dir"]);
+    h.click("p0.sugg.0");
+    assert!(h.tab(0).addr.ends_with(&format!("bbb_dir{}", std::path::MAIN_SEPARATOR)));
+    h.key(Key::Enter);
+    h.settle();
+    assert!(h.tab(0).path.ends_with("bbb_dir"));
+    // 環境變數
+    std::env::set_var("FASTFM_T_DIR", d.path());
+    h.keym(CTRL, Key::L);
+    h.typ(&format!("%FASTFM_T_DIR%{}aaa", std::path::MAIN_SEPARATOR));
+    assert_eq!(h.tab(0).addr_sugg, vec!["aaa_dir"]);
+    h.key(Key::Enter); // 沒選建議時直接前往輸入的路徑（不存在 → 狀態訊息）
+    h.settle();
+    assert!(h.tab(0).path.ends_with("bbb_dir"));
+    h.keym(CTRL, Key::L);
+    h.typ("%FASTFM_T_DIR%");
+    h.key(Key::Enter);
+    h.settle();
+    assert_eq!(h.tab(0).path, d.path(), "%VAR% 應展開");
+}
+
+#[test]
+fn search_filter_popup_dirs_only_and_content_search() {
+    let d = data();
+    let mut h = H::new(d.path(), d.path());
+    h.click("p0.filter");
+    h.click("p0.filter.dirs");
+    assert!(h.tab(0).filter_ui.dirs_only);
+    h.click("p0.filter.run");
+    h.settle();
+    assert_eq!(h.tab(0).mode, Mode::Search);
+    let mut names: Vec<String> = h.tab(0).entries.iter().map(|e| e.name().into_owned()).collect();
+    names.sort();
+    assert_eq!(names, vec!["aaa_dir", "bbb_dir"]);
+    // 改成搜尋檔案內容
+    h.click("p0.filter");
+    h.click("p0.filter.clear");
+    h.click("p0.filter.content");
+    assert!(h.tab(0).filter_ui.content && !h.tab(0).filter_ui.dirs_only);
+    h.click("p0.filter.kind.文件");
+    assert_eq!(h.tab(0).filter_ui.kind, Some(KindCat::Document));
+    h.key(Key::Escape);
+    h.click("p0.search");
+    h.typ("hello 2");
+    h.key(Key::Enter);
+    h.settle();
+    let mut names: Vec<String> = h.tab(0).entries.iter().map(|e| e.name().into_owned()).collect();
+    names.sort();
+    assert_eq!(names.len(), 11, "{:?}", names); // file02, file20..29
+    assert!(names.contains(&"file02.txt".to_string()) && names.contains(&"file29.txt".to_string()));
+}
+
+fn make_zip(dir: &Path) -> std::path::PathBuf {
+    let src = dir.join("zsrc");
+    std::fs::create_dir_all(src.join("內層")).unwrap();
+    std::fs::write(src.join("說明.txt"), "壓縮檔內的說明").unwrap();
+    std::fs::write(src.join("內層").join("a.rs"), "fn main(){}").unwrap();
+    let z = dir.join("pack.zip");
+    fastfm_core::archive::compress(&[src.join("說明.txt"), src.join("內層")], &z, &Default::default()).unwrap();
+    std::fs::remove_dir_all(&src).unwrap();
+    z
+}
+
+#[test]
+fn zip_browse_preview_extract_and_compress() {
+    let d = data();
+    let z = make_zip(d.path());
+    let mut h = H::new(d.path(), d.path());
+    h.app.s.show_preview = true;
+    h.dclick("p0.item.pack.zip");
+    h.settle();
+    assert_eq!(h.tab(0).path, z);
+    assert!(h.tab(0).in_zip);
+    let mut names: Vec<String> = h.tab(0).entries.iter().map(|e| e.name().into_owned()).collect();
+    names.sort();
+    assert_eq!(names, vec!["內層", "說明.txt"]);
+    // 預覽壓縮檔內的文字
+    h.click("p0.item.說明.txt");
+    for _ in 0..100 {
+        h.frame(vec![]);
+        if h.app.preview().text_encoding().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(h.app.preview().text_encoding(), Some("UTF-8"));
+    // 壓縮檔內不能刪除
+    h.key(Key::Delete);
+    assert!(h.app.confirm.is_none(), "壓縮檔內不應出現刪除確認");
+    // 進入內層資料夾、開啟檔案（先解到暫存）
+    h.dclick("p0.item.內層");
+    h.settle();
+    assert!(h.tab(0).path.ends_with("內層"));
+    h.dclick("p0.item.a.rs");
+    h.settle();
+    assert!(h.app.log_actions.iter().any(|a| a == "open-zip 內層/a.rs"), "{:?}", h.app.log_actions);
+    assert!(h.app.status.contains("已取出"), "{}", h.app.status);
+    // 回到上兩層，右鍵解壓縮到資料夾
+    h.click("p0.up");
+    h.click("p0.up");
+    h.settle();
+    assert_eq!(h.tab(0).path, d.path());
+    h.rclick("p0.item.pack.zip");
+    h.click("menu.解壓縮到「pack」");
+    h.settle();
+    assert_eq!(std::fs::read_to_string(d.path().join("pack").join("說明.txt")).unwrap(), "壓縮檔內的說明");
+    assert!(d.path().join("pack").join("內層").join("a.rs").exists());
+    // 多選後壓縮成 zip
+    h.click("p0.item.file01.txt");
+    h.mods = CTRL;
+    h.click("p0.item.file02.txt");
+    h.mods = Modifiers::NONE;
+    h.rclick("p0.item.file02.txt");
+    h.click("menu.壓縮成 zip");
+    h.settle();
+    let made = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".zip") && n != "pack.zip").collect::<Vec<_>>();
+    assert_eq!(made.len(), 1, "{:?}", made);
+    let idx = fastfm_core::archive::ZipIndex::open(&d.path().join(&made[0])).unwrap();
+    assert_eq!(idx.children("").len(), 2);
+}
+
+#[test]
+fn conflict_dialog_keep_both_skip_all_and_undo_move() {
+    let a = data();
+    let b = tempfile::tempdir().unwrap();
+    std::fs::write(b.path().join("file03.txt"), "old").unwrap();
+    std::fs::write(b.path().join("file04.txt"), "old4").unwrap();
+    let mut h = H::new(a.path(), b.path());
+    h.click("p0.item.file03.txt");
+    h.mods = CTRL;
+    h.click("p0.item.file05.txt");
+    h.mods = Modifiers::NONE;
+    let r = h.rect("p0.item.file03.txt");
+    h.drag(Pos2::new(r.left() + 50.0, r.center().y), h.rect("p1.bg").center());
+    h.settle();
+    assert!(h.app.conflict_pending(), "同名應跳出衝突對話框");
+    h.click("conflict.keepboth");
+    h.settle();
+    assert_eq!(std::fs::read_to_string(b.path().join("file03.txt")).unwrap(), "old");
+    assert!(b.path().join("file03 (2).txt").exists() && b.path().join("file05.txt").exists());
+    assert!(!a.path().join("file03.txt").exists(), "同磁碟預設移動");
+    // 復原移動（指令列按鈕）
+    h.click("cmd.undo");
+    h.settle();
+    assert!(a.path().join("file03.txt").exists() && a.path().join("file05.txt").exists());
+    assert!(!b.path().join("file03 (2).txt").exists());
+    // Ctrl 複製兩個衝突檔案：略過＋全部套用
+    h.click("p0.item.file03.txt");
+    h.mods = CTRL;
+    h.click("p0.item.file04.txt");
+    let r = h.rect("p0.item.file03.txt");
+    h.drag(Pos2::new(r.left() + 50.0, r.center().y), h.rect("p1.bg").center());
+    h.mods = Modifiers::NONE;
+    h.settle();
+    assert!(h.app.conflict_pending());
+    h.click("conflict.all");
+    h.click("conflict.skip");
+    h.settle();
+    assert!(!h.app.conflict_pending(), "全部套用後不再詢問");
+    assert_eq!(std::fs::read_to_string(b.path().join("file04.txt")).unwrap(), "old4");
+    assert!(a.path().join("file03.txt").exists(), "複製不動來源");
+    assert!(h.app.log_actions.iter().any(|x| x == "conflict Skip all=true"));
+}
+
+#[test]
+fn job_progress_pause_resume_and_cancel() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    std::fs::write(a.path().join("big.bin"), vec![1u8; 3 << 20]).unwrap();
+    let mut h = H::new(a.path(), b.path());
+    h.app.job_start_paused = true;
+    let r = h.rect("p0.item.big.bin");
+    h.mods = CTRL;
+    h.drag(Pos2::new(r.left() + 40.0, r.center().y), h.rect("p1.bg").center());
+    h.mods = Modifiers::NONE;
+    for _ in 0..5 {
+        h.frame(vec![]);
+    }
+    assert!(h.app.job_running());
+    h.rect("job.pause");
+    h.click("job.cancel");
+    for _ in 0..100 {
+        h.frame(vec![]);
+        if !h.app.job_running() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!h.app.job_running());
+    assert!(h.app.status.contains("已取消"), "{}", h.app.status);
+    assert!(!b.path().join("big.bin").exists(), "取消後不留半成品");
+    // 再一次：按「繼續」後完成
+    let r = h.rect("p0.item.big.bin");
+    h.mods = CTRL;
+    h.drag(Pos2::new(r.left() + 40.0, r.center().y), h.rect("p1.bg").center());
+    h.mods = Modifiers::NONE;
+    for _ in 0..5 {
+        h.frame(vec![]);
+    }
+    h.click("job.pause");
+    h.app.job_start_paused = false;
+    h.settle();
+    assert_eq!(std::fs::metadata(b.path().join("big.bin")).unwrap().len(), 3 << 20);
+}
+
+#[test]
+fn undo_rename_and_new_folder_needs_confirm() {
+    let d = data();
+    let mut h = H::new(d.path(), d.path());
+    h.click("p0.item.file05.txt");
+    h.key(Key::F2);
+    h.keym(CTRL, Key::A);
+    h.typ("改名.txt");
+    h.key(Key::Enter);
+    h.settle();
+    assert!(d.path().join("改名.txt").exists());
+    h.keym(CTRL, Key::Z);
+    h.settle();
+    assert!(d.path().join("file05.txt").exists() && !d.path().join("改名.txt").exists(), "Ctrl+Z 復原改名");
+    // 新資料夾 → 復原需要確認（送回收筒），按取消就不動
+    h.keym(CTRL_SHIFT, Key::N);
+    h.settle();
+    h.key(Key::Escape);
+    let nf = std::fs::read_dir(d.path()).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("新資料夾")).map(|e| e.path());
+    let nf = nf.expect("應建立新資料夾");
+    h.keym(CTRL, Key::Z);
+    assert!(matches!(h.app.confirm, Some(Confirm::Undo(_))), "復原新資料夾要先確認");
+    h.click("confirm.no");
+    assert!(nf.exists());
+}
+
+#[test]
+fn ctrl_wheel_icon_size_toggles_and_folder_view_memory() {
+    let d = data();
+    let mut h = H::new(d.path(), d.path());
+    h.click("status.grid");
+    let before = h.app.s.icon_size;
+    let bg = h.rect("p0.bg").center();
+    h.wheel(bg, 120.0, CTRL);
+    assert!(h.app.s.icon_size > before, "Ctrl+滾輪放大圖示 {} -> {}", before, h.app.s.icon_size);
+    h.wheel(bg, -400.0, CTRL);
+    assert!(h.app.s.icon_size < before);
+    h.click("status.details");
+    let rh = h.app.s.row_height;
+    h.wheel(bg, 120.0, CTRL);
+    assert!(h.app.s.row_height > rh, "詳細資料檢視 Ctrl+滾輪調整列高");
+    // Ctrl+H 隱藏的項目、Ctrl+Shift+H 副檔名
+    h.click("p0.item.file01.txt");
+    h.keym(CTRL, Key::H);
+    assert!(h.app.s.show_hidden);
+    h.keym(CTRL_SHIFT, Key::H);
+    assert!(!h.app.s.show_ext);
+    // 多選顯示總大小
+    h.mods = CTRL;
+    h.click("p0.item.file02.txt");
+    h.mods = Modifiers::NONE;
+    h.frame(vec![]);
+    h.rect("status.selection");
+    // 每資料夾記住檢視
+    h.app.s.remember_folder_view = true;
+    h.click("status.grid");
+    h.frame(vec![]);
+    h.dclick("p0.item.aaa_dir");
+    h.settle();
+    h.click("status.list");
+    h.frame(vec![]);
+    h.click("p0.back");
+    h.settle();
+    assert_eq!(h.tab(0).view_mode, ViewMode::Grid, "回到上層恢復大圖示");
+    h.click("p0.fwd");
+    h.settle();
+    assert_eq!(h.tab(0).view_mode, ViewMode::List, "子資料夾記得清單檢視");
+}
+
+#[test]
+fn preview_gif_animation_big5_text_and_audio_fallback() {
+    let d = tempfile::tempdir().unwrap();
+    let mut data = Vec::new();
+    {
+        let mut enc = image::codecs::gif::GifEncoder::new(&mut data);
+        for i in 0..3u8 {
+            let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([i * 80, 0, 0, 255]));
+            enc.encode_frame(image::Frame::from_parts(img, 0, 0, image::Delay::from_numer_denom_ms(80, 1))).unwrap();
+        }
+    }
+    std::fs::write(d.path().join("anim.gif"), data).unwrap();
+    let (big5, _, _) = encoding_rs::BIG5.encode("繁體中文的設定檔，內容用 Big5 編碼存檔。");
+    std::fs::write(d.path().join("big5.txt"), &*big5).unwrap();
+    std::fs::write(d.path().join("song.mp3"), vec![0u8; 100]).unwrap();
+    let mut h = H::new(d.path(), d.path());
+    h.app.s.show_preview = true;
+    h.click("p0.item.anim.gif");
+    for _ in 0..200 {
+        h.frame(vec![]);
+        if h.app.preview().anim_frames() > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(h.app.preview().anim_frames(), 3);
+    assert!(h.app.preview().is_animating());
+    h.click("preview.anim");
+    assert!(!h.app.preview().is_animating(), "按鈕可暫停動畫");
+    h.click("p0.item.big5.txt");
+    for _ in 0..200 {
+        h.frame(vec![]);
+        if h.app.preview().text_encoding().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(h.app.preview().anim_frames(), 0, "離開 GIF 後釋放影格");
+    assert_eq!(h.app.preview().text_encoding(), Some("Big5"));
+    h.click("p0.item.song.mp3");
+    h.settle();
+    assert_eq!(h.app.preview().kind(), crate::preview::Kind::Audio);
+    h.click("preview.play");
+    assert!(h.app.preview().player_error().is_some(), "非 Windows／無法播放時顯示訊息，不當機");
+    // 關閉預覽窗釋放資源
+    h.keym(Modifiers::NONE, Key::F3);
+    h.frame(vec![]);
+    assert!(h.app.preview().path.is_none());
+}
+
+#[test]
+fn preview_panel_width_stable_with_long_path() {
+    let d = tempfile::tempdir().unwrap();
+    let deep = d.path().join("非常長的資料夾名稱_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("很長的檔名_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.txt"), "x".repeat(800)).unwrap();
+    let mut h = H::new(&deep, &deep);
+    h.app.s.show_preview = true;
+    h.settle();
+    let w0 = h.rect("preview.panel").width();
+    h.click("p0.item.很長的檔名_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.txt");
+    for _ in 0..50 {
+        h.frame(vec![]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let w1 = h.rect("preview.panel").width();
+    eprintln!("panel {} {} pref {}", w0, w1, h.app.s.preview_width);
+    assert!((w1 - w0).abs() < 2.0, "預覽面板不應被長路徑撐寬：{} -> {}", w0, w1);
 }

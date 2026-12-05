@@ -1,5 +1,8 @@
 use crate::nav::{nav_ui, NavItems, NavReq};
-use crate::pane::{Action, DragPayload, ListCtx, Mode, Pane, Tab};
+use crate::pane::{Action, DragPayload, ListCtx, Mode, Pane, Tab, TabDrag};
+use fastfm_core::ops::{Conflict, OpCtl};
+use fastfm_core::undo::UndoRec;
+use std::collections::VecDeque;
 use crate::platform;
 use crate::preview::Preview;
 use crate::settings::{format_binding, format_shortcut, Binding, Cmd, PaneState, Settings, TabState, ThemeMode, ViewMode};
@@ -22,6 +25,7 @@ use std::time::{Duration, Instant};
 
 enum Confirm {
     Trash { paths: Vec<PathBuf> },
+    Undo(UndoRec),
     Rename,
     Reset,
 }
@@ -31,6 +35,66 @@ struct OpDone {
     refresh: Vec<PathBuf>,
     trashed: Vec<PathBuf>,
     select: Option<String>,
+}
+
+/// 背景檔案工作（佇列，一次執行一個）
+#[derive(Clone)]
+enum JobKind {
+    Transfer { srcs: Vec<PathBuf>, dest: PathBuf, mov: bool },
+    Extract { zip: PathBuf, dest: PathBuf },
+    Compress { srcs: Vec<PathBuf>, dest_zip: PathBuf },
+}
+
+enum JobMsg {
+    Conflict { src: PathBuf, dst: PathBuf, reply: mpsc::Sender<(Conflict, bool)> },
+    Done(OpDone, Option<UndoRec>),
+}
+
+struct Job {
+    label: String,
+    ctl: Arc<OpCtl>,
+    started: Instant,
+    rx: mpsc::Receiver<JobMsg>,
+    /// 暫停累計（不算進速度）
+    paused_total: Duration,
+    paused_since: Option<Instant>,
+}
+
+struct ConflictAsk {
+    src: PathBuf,
+    dst: PathBuf,
+    reply: mpsc::Sender<(Conflict, bool)>,
+    all: bool,
+}
+
+fn job_label(k: &JobKind) -> String {
+    match k {
+        JobKind::Transfer { srcs, mov, .. } => format!("{} {} 個項目", if *mov { "移動" } else { "複製" }, srcs.len()),
+        JobKind::Extract { zip, .. } => format!("解壓縮 {}", zip.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
+        JobKind::Compress { dest_zip, .. } => format!("壓縮成 {}", dest_zip.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
+    }
+}
+
+/// 在 zip 內的虛擬路徑
+fn is_virtual(p: &std::path::Path) -> bool {
+    !p.exists() && fastfm_core::archive::split_zip_path(p).map(|(_, i)| !i.is_empty()).unwrap_or(false)
+}
+
+fn sort_code(k: SortKey) -> u8 {
+    match k {
+        SortKey::Name => 0,
+        SortKey::Modified => 1,
+        SortKey::Kind => 2,
+        SortKey::Size => 3,
+    }
+}
+fn sort_from(c: u8) -> SortKey {
+    match c {
+        1 => SortKey::Modified,
+        2 => SortKey::Kind,
+        3 => SortKey::Size,
+        _ => SortKey::Name,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -86,6 +150,12 @@ pub struct App {
     pane_rects: [Rect; 2],
     dragging_out: bool,
     pub log_actions: Vec<String>,
+    jobs: VecDeque<JobKind>,
+    job: Option<Job>,
+    conflict: Option<ConflictAsk>,
+    pub undo: Option<UndoRec>,
+    /// 測試用：新工作一開始就暫停
+    pub job_start_paused: bool,
 }
 
 fn home() -> PathBuf {
@@ -139,7 +209,7 @@ impl App {
                 let p = if idx == 1 && cfg!(windows) { PathBuf::new() } else { home() };
                 tabs.push(Tab::new(p, ctx, s.show_hidden, s.default_view));
             }
-            Pane { tabs, active }
+            Pane::new(tabs, active)
         };
         let mut left = mk_pane(0, args.left.clone(), &s);
         let right = mk_pane(1, args.right.clone(), &s);
@@ -186,6 +256,11 @@ impl App {
             pane_rects: [Rect::NOTHING; 2],
             dragging_out: false,
             log_actions: vec![],
+            jobs: VecDeque::new(),
+            job: None,
+            conflict: None,
+            undo: None,
+            job_start_paused: false,
             s,
         }
     }
@@ -254,7 +329,7 @@ impl App {
 
     fn current_dir_of(&self, pi: usize) -> Option<PathBuf> {
         let t = self.panes[pi].tab();
-        if t.mode == Mode::Dir && !platform::is_root_view(&t.path) {
+        if t.mode == Mode::Dir && !t.in_zip && !platform::is_root_view(&t.path) {
             Some(t.path.clone())
         } else {
             None
@@ -263,39 +338,202 @@ impl App {
 
     fn transfer(&mut self, srcs: Vec<PathBuf>, dest: PathBuf, cut: bool, ctx: &egui::Context) {
         let n = srcs.len();
+        if srcs.iter().any(|p| is_virtual(p)) || is_virtual(&dest) {
+            self.status = "壓縮檔內的項目不能直接複製或移動，請先解壓縮".into();
+            return;
+        }
         crate::log(&format!("transfer {} items cut={} dest={}", n, cut, dest.display()));
         self.log_actions.push(format!("transfer {} {} {}", n, if cut { "move" } else { "copy" }, dest.display()));
-        self.start_op(format!("{} {} 個項目…", if cut { "移動" } else { "複製" }, n), ctx, move || {
-            let mut errs = vec![];
-            let mut refresh = vec![dest.clone()];
-            let mut first = None;
-            for s in &srcs {
-                let r = if cut { fsops::move_into(s, &dest) } else { fsops::copy_into(s, &dest) };
-                match r {
-                    Ok(p) => {
-                        if first.is_none() {
-                            first = p.file_name().map(|x| x.to_string_lossy().into_owned());
+        self.enqueue(JobKind::Transfer { srcs, dest, mov: cut }, ctx);
+    }
+
+    fn enqueue(&mut self, k: JobKind, ctx: &egui::Context) {
+        self.jobs.push_back(k);
+        self.poll_jobs(ctx);
+    }
+
+    fn start_job(&mut self, k: JobKind, ctx: &egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        let ctl = Arc::new(OpCtl::default());
+        if self.job_start_paused {
+            ctl.pause.store(true, Ordering::Relaxed);
+        }
+        let label = job_label(&k);
+        let ctl2 = ctl.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let (done, undo) = match k {
+                JobKind::Transfer { srcs, dest, mov } => {
+                    let mut apply_all: Option<Conflict> = None;
+                    let tx2 = tx.clone();
+                    let ctx3 = ctx2.clone();
+                    let rep = fastfm_core::ops::transfer(&srcs, &dest, mov, &ctl2, &mut |src, dst| {
+                        if let Some(c) = apply_all {
+                            return c;
                         }
-                        if cut {
+                        let (rtx, rrx) = mpsc::channel();
+                        if tx2.send(JobMsg::Conflict { src: src.to_path_buf(), dst: dst.to_path_buf(), reply: rtx }).is_err() {
+                            return Conflict::Skip;
+                        }
+                        ctx3.request_repaint();
+                        match rrx.recv() {
+                            Ok((c, all)) => {
+                                if all {
+                                    apply_all = Some(c);
+                                }
+                                c
+                            }
+                            Err(_) => Conflict::Skip,
+                        }
+                    });
+                    let mut refresh = vec![dest.clone()];
+                    if mov {
+                        for s in &srcs {
                             if let Some(pp) = s.parent() {
-                                refresh.push(pp.to_path_buf());
+                                if !refresh.iter().any(|r| r == pp) {
+                                    refresh.push(pp.to_path_buf());
+                                }
                             }
                         }
                     }
-                    Err(e) => errs.push(e),
+                    let verb = if mov { "移動" } else { "複製" };
+                    let msg = if rep.cancelled {
+                        format!("已取消{}（完成 {} 項）", verb, rep.done.len())
+                    } else if !rep.errors.is_empty() {
+                        format!("完成 {} 項，{} 個失敗：{}", rep.done.len(), rep.errors.len(), rep.errors[0])
+                    } else {
+                        format!(
+                            "已{} {} 個項目到 {}{}",
+                            verb,
+                            rep.done.len(),
+                            dest.display(),
+                            if rep.skipped > 0 { format!("（略過 {} 項）", rep.skipped) } else { String::new() }
+                        )
+                    };
+                    let select = rep.done.first().and_then(|d| d.1.file_name()).map(|n| n.to_string_lossy().into_owned());
+                    let undo = if mov && !rep.done.is_empty() { Some(UndoRec::Moved(rep.done.clone())) } else { None };
+                    (OpDone { msg, refresh, trashed: vec![], select }, undo)
+                }
+                JobKind::Extract { zip, dest } => {
+                    let parent = dest.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| dest.clone());
+                    let msg = match fastfm_core::archive::extract_all(&zip, &dest, &ctl2) {
+                        Ok(r) if r.cancelled => format!("已取消解壓縮（已解出 {} 個檔案）", r.files),
+                        Ok(r) => format!(
+                            "已解壓縮 {} 個檔案到 {}{}",
+                            r.files,
+                            dest.display(),
+                            if r.skipped_existing > 0 { format!("（{} 個已存在的檔案未覆蓋）", r.skipped_existing) } else { String::new() }
+                        ),
+                        Err(e) => format!("解壓縮失敗：{}", e),
+                    };
+                    let select = if parent != dest { dest.file_name().map(|n| n.to_string_lossy().into_owned()) } else { None };
+                    (OpDone { msg, refresh: vec![parent, dest], trashed: vec![], select }, None)
+                }
+                JobKind::Compress { srcs, dest_zip } => {
+                    let parent = dest_zip.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                    let msg = match fastfm_core::archive::compress(&srcs, &dest_zip, &ctl2) {
+                        Ok(true) => format!("已壓縮成 {}", dest_zip.display()),
+                        Ok(false) => "已取消壓縮".into(),
+                        Err(e) => format!("壓縮失敗：{}", e),
+                    };
+                    let select = dest_zip.file_name().map(|n| n.to_string_lossy().into_owned());
+                    (OpDone { msg, refresh: vec![parent], trashed: vec![], select }, None)
+                }
+            };
+            let _ = tx.send(JobMsg::Done(done, undo));
+            ctx2.request_repaint();
+        });
+        let paused_since = if self.job_start_paused { Some(Instant::now()) } else { None };
+        self.job = Some(Job { label, ctl, started: Instant::now(), rx, paused_total: Duration::ZERO, paused_since });
+    }
+
+    fn poll_jobs(&mut self, ctx: &egui::Context) {
+        if self.job.is_none() {
+            if let Some(k) = self.jobs.pop_front() {
+                self.start_job(k, ctx);
+            }
+        }
+        let Some(job) = &self.job else { return };
+        let mut finished = None;
+        while let Ok(m) = job.rx.try_recv() {
+            match m {
+                JobMsg::Conflict { src, dst, reply } => self.conflict = Some(ConflictAsk { src, dst, reply, all: false }),
+                JobMsg::Done(d, u) => finished = Some((d, u)),
+            }
+        }
+        if let Some((done, undo)) = finished {
+            self.job = None;
+            self.conflict = None;
+            if undo.is_some() {
+                self.undo = undo;
+            }
+            self.apply_done(done, ctx);
+            if !self.jobs.is_empty() {
+                self.poll_jobs(ctx);
+            }
+        } else if self.conflict.is_none() {
+            // 只有工作進行中才定時重繪（更新進度）
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+    }
+
+    fn apply_done(&mut self, done: OpDone, ctx: &egui::Context) {
+        crate::log(&format!("op done: {}", done.msg));
+        self.status = done.msg;
+        if !done.trashed.is_empty() {
+            self.dupes.remove_trashed(&done.trashed);
+        }
+        if let Some(s) = &done.select {
+            for p in &mut self.panes {
+                let t = p.tab_mut();
+                if done.refresh.first() == Some(&t.path) {
+                    t.pending_select = Some(s.clone());
                 }
             }
-            OpDone {
-                msg: if errs.is_empty() {
-                    format!("已{} {} 個項目到 {}", if cut { "移動" } else { "複製" }, n, dest.display())
-                } else {
-                    format!("完成，但有 {} 個失敗：{}", errs.len(), errs[0])
-                },
-                refresh,
-                trashed: vec![],
-                select: first,
+        }
+        let r = done.refresh.clone();
+        self.refresh_dirs(&r, ctx);
+    }
+
+    /// 復原上一個移動／重新命名／新增資料夾
+    fn do_undo(&mut self, ctx: &egui::Context) {
+        let Some(rec) = self.undo.clone() else {
+            self.status = "沒有可以復原的動作".into();
+            return;
+        };
+        if rec.needs_confirm() {
+            self.confirm = Some(Confirm::Undo(rec));
+            return;
+        }
+        self.run_undo(rec, ctx);
+    }
+
+    fn run_undo(&mut self, rec: UndoRec, ctx: &egui::Context) {
+        let mut dirs: Vec<PathBuf> = vec![];
+        let mut add = |p: &std::path::Path| {
+            if let Some(d) = p.parent() {
+                if !dirs.iter().any(|x| x == d) {
+                    dirs.push(d.to_path_buf());
+                }
             }
-        });
+        };
+        match &rec {
+            UndoRec::Moved(v) => v.iter().for_each(|(a, b)| {
+                add(a);
+                add(b);
+            }),
+            UndoRec::Renamed { from, .. } => add(from),
+            UndoRec::NewFolder(p) => add(p),
+        }
+        self.log_actions.push(format!("undo {}", rec.describe()));
+        match fastfm_core::undo::undo(&rec) {
+            Ok(m) => {
+                self.status = m;
+                self.undo = None;
+            }
+            Err(e) => self.status = format!("無法復原：{}", e),
+        }
+        self.refresh_dirs(&dirs, ctx);
     }
 
     fn paste(&mut self, pi: usize, ctx: &egui::Context) {
@@ -349,11 +587,24 @@ impl App {
     }
 
     fn handle_action(&mut self, pi: usize, a: Action, ctx: &egui::Context) {
+        let in_zip = self.panes[pi].tab().in_zip;
+        if in_zip && matches!(a, Action::Cut | Action::Paste | Action::Trash | Action::Rename | Action::RenameCommit(..) | Action::BatchRename | Action::NewFolder | Action::Compress | Action::Drop { .. }) {
+            self.status = "壓縮檔內只能瀏覽、預覽與開啟；要修改請先解壓縮".into();
+            return;
+        }
         match a {
             Action::Activate => self.active = pi,
             Action::OpenFile(p) => {
-                if p.is_dir() {
+                let zip_file = fastfm_core::archive::is_zip_name(&p) && p.is_file();
+                if p.is_dir() || zip_file {
                     self.panes[pi].tab_mut().navigate(p, ctx);
+                } else if is_virtual(&p) {
+                    let vdir = self.panes[pi].tab().zip.as_ref().map(|z| z.is_dir(&fastfm_core::archive::split_zip_path(&p).map(|x| x.1).unwrap_or_default())).unwrap_or(false);
+                    if vdir {
+                        self.panes[pi].tab_mut().navigate(p, ctx);
+                    } else {
+                        self.open_in_zip(p, ctx);
+                    }
                 } else if cfg!(test) {
                     self.log_actions.push(format!("open {}", p.display()));
                 } else if let Err(e) = platform::open_default(&p) {
@@ -413,6 +664,7 @@ impl App {
             }
             Action::RenameCommit(p, new) => match fsops::rename_one(&p, &new) {
                 Ok(np) => {
+                    self.undo = Some(UndoRec::Renamed { from: p.clone(), to: np.clone() });
                     let dir = np.parent().map(|p| p.to_path_buf()).unwrap_or_default();
                     for pane in &mut self.panes {
                         let t = pane.tab_mut();
@@ -436,6 +688,7 @@ impl App {
                 if let Some(d) = self.current_dir_of(pi) {
                     match fsops::new_folder(&d) {
                         Ok(p) => {
+                            self.undo = Some(UndoRec::NewFolder(p.clone()));
                             let t = self.panes[pi].tab_mut();
                             t.pending_select = p.file_name().map(|x| x.to_string_lossy().into_owned());
                             t.pending_rename = true;
@@ -486,7 +739,62 @@ impl App {
                 self.active = pi;
                 self.transfer(paths, dest, mov, ctx);
             }
+            Action::Extract { zip, to_folder } => {
+                let Some(parent) = zip.parent().map(|p| p.to_path_buf()) else { return };
+                let dest = if to_folder {
+                    let stem = zip.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "解壓縮".into());
+                    fsops::unique_target(&parent, &stem)
+                } else {
+                    parent
+                };
+                self.log_actions.push(format!("extract {}", dest.display()));
+                self.enqueue(JobKind::Extract { zip, dest }, ctx);
+            }
+            Action::Compress => {
+                let sel = self.panes[pi].tab().selected_paths();
+                let Some(dir) = self.current_dir_of(pi).or_else(|| sel.first().and_then(|p| p.parent().map(|x| x.to_path_buf()))) else { return };
+                if sel.is_empty() {
+                    return;
+                }
+                let base = if sel.len() == 1 {
+                    sel[0].file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "封存".into())
+                } else {
+                    dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "封存".into())
+                };
+                let dest_zip = fsops::unique_target(&dir, &format!("{}.zip", base));
+                self.log_actions.push(format!("compress {}", dest_zip.display()));
+                self.enqueue(JobKind::Compress { srcs: sel, dest_zip }, ctx);
+            }
         }
+    }
+
+    /// 開啟壓縮檔內的檔案：先解到暫存資料夾再用預設程式開啟
+    fn open_in_zip(&mut self, p: PathBuf, ctx: &egui::Context) {
+        let Some((zip, inner)) = fastfm_core::archive::split_zip_path(&p) else { return };
+        self.log_actions.push(format!("open-zip {}", inner));
+        let test = cfg!(test);
+        self.start_op(format!("從壓縮檔取出 {}…", inner), ctx, move || {
+            let r = (|| -> Result<PathBuf, String> {
+                let idx = fastfm_core::archive::ZipIndex::open(&zip)?;
+                let data = idx.read(&inner, 4 << 30)?;
+                let h = fastfm_core::util::unix_secs(std::time::SystemTime::now());
+                let dir = std::env::temp_dir().join("fastfm-zip").join(format!("{:x}", h ^ (data.len() as i64)));
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let name = inner.rsplit('/').next().unwrap_or("file");
+                let out = dir.join(name);
+                std::fs::write(&out, data).map_err(|e| e.to_string())?;
+                Ok(out)
+            })();
+            let msg = match r {
+                Ok(out) if test => format!("已取出到 {}", out.display()),
+                Ok(out) => match platform::open_default(&out) {
+                    Ok(()) => format!("已開啟（暫存於 {}）", out.display()),
+                    Err(e) => e,
+                },
+                Err(e) => format!("無法取出：{}", e),
+            };
+            OpDone { msg, refresh: vec![], trashed: vec![], select: None }
+        });
     }
 
     fn toggle_pin(&mut self, p: PathBuf) {
@@ -563,6 +871,25 @@ impl App {
             Cmd::ViewDetails => self.tab().view_mode = ViewMode::Details,
             Cmd::ViewList => self.tab().view_mode = ViewMode::List,
             Cmd::ViewGrid => self.tab().view_mode = ViewMode::Grid,
+            Cmd::PrevTab => {
+                let p = &mut self.panes[pi];
+                p.active = (p.active + p.tabs.len() - 1) % p.tabs.len();
+            }
+            Cmd::ReopenTab => {
+                let from = if !self.panes[pi].closed.is_empty() { pi } else { 1 - pi };
+                if let Some((path, view)) = self.panes[from].closed.pop() {
+                    let sh = self.s.show_hidden;
+                    let pane = &mut self.panes[pi];
+                    pane.tabs.push(Tab::new(path, ctx, sh, view));
+                    pane.active = pane.tabs.len() - 1;
+                    self.log_actions.push("reopen-tab".into());
+                } else {
+                    self.status = "沒有最近關閉的分頁".into();
+                }
+            }
+            Cmd::Undo => self.do_undo(ctx),
+            Cmd::ToggleHidden => self.s.show_hidden = !self.s.show_hidden,
+            Cmd::ToggleExt => self.s.show_ext = !self.s.show_ext,
         }
     }
 
@@ -571,7 +898,7 @@ impl App {
         let chord_edge = chord && !self.ctrl_v_was_down;
         self.ctrl_v_was_down = chord;
         let mouse = self.mouse_nav.take();
-        if self.confirm.is_some() || self.capture.is_some() {
+        if self.confirm.is_some() || self.capture.is_some() || self.conflict.is_some() {
             return;
         }
         let typing = ctx.wants_keyboard_input();
@@ -579,7 +906,7 @@ impl App {
         let mut cmds: Vec<(Cmd, egui::KeyboardShortcut)> = Cmd::ALL.iter().filter_map(|&c| self.s.shortcut(c).map(|k| (c, k))).collect();
         let weight = |m: Modifiers| m.ctrl as u8 + m.command as u8 + m.shift as u8 + m.alt as u8;
         cmds.sort_by_key(|(_, k)| std::cmp::Reverse(weight(k.modifiers)));
-        let global = [Cmd::NewTab, Cmd::CloseTab, Cmd::NextTab, Cmd::Search, Cmd::Address, Cmd::ToggleDual, Cmd::ToggleNav, Cmd::TogglePreview, Cmd::Settings, Cmd::Refresh];
+        let global = [Cmd::NewTab, Cmd::CloseTab, Cmd::NextTab, Cmd::PrevTab, Cmd::ReopenTab, Cmd::Search, Cmd::Address, Cmd::ToggleDual, Cmd::ToggleNav, Cmd::TogglePreview, Cmd::Settings, Cmd::Refresh];
         let mut fired: Vec<Cmd> = vec![];
         if let Some(btn) = mouse {
             for c in Cmd::ALL {
@@ -662,7 +989,7 @@ impl App {
         let mut want: Vec<PathBuf> = vec![];
         for p in &self.panes {
             for t in &p.tabs {
-                if t.mode == Mode::Dir && !platform::is_root_view(&t.path) && !want.contains(&t.path) {
+                if t.mode == Mode::Dir && !t.in_zip && !platform::is_root_view(&t.path) && !want.contains(&t.path) {
                     want.push(t.path.clone());
                 }
             }
@@ -881,6 +1208,8 @@ impl App {
         self.dupes.poll();
         self.space.poll();
         self.poll_watch(ctx);
+        self.poll_jobs(ctx);
+        self.folder_views();
         if let Some(rx) = &self.ops_rx {
             if let Ok(done) = rx.try_recv() {
                 self.ops_rx = None;
@@ -953,8 +1282,9 @@ impl App {
 
         // 3. 指令列
         self.command_bar(ctx, &mut actions);
-        // 4. 狀態列
+        // 4. 狀態列與工作進度
         self.status_bar(ctx);
+        self.job_panel(ctx);
 
         // 5. 導覽窗格
         let mut nreqs = vec![];
@@ -1009,7 +1339,9 @@ impl App {
             rec(|| "preview.panel".into(), r.response.rect);
         }
         if let Some(p) = self.preview.open_request.take() {
-            if let Err(e) = platform::open_default(&p) {
+            if is_virtual(&p) {
+                self.open_in_zip(p, ctx);
+            } else if let Err(e) = platform::open_default(&p) {
                 self.status = e;
             }
         }
@@ -1028,6 +1360,7 @@ impl App {
             self.handle_action(pi, a, ctx);
         }
         self.drag_feedback(ctx);
+        self.tab_drag(ctx);
         self.external_drop(ctx);
 
         // 8. 對話框與工具視窗
@@ -1068,6 +1401,9 @@ impl App {
             let t = self.panes[self.active].tab();
             let target = t.cursor_entry().filter(|_| !platform::is_root_view(&t.path) || t.mode == Mode::Search).map(|e| (e.path.to_path_buf(), e.is_dir));
             self.preview.set_target(target, ctx);
+        } else {
+            // 預覽窗關閉時釋放預覽資源（圖片、動畫影格、播放器）
+            self.preview.set_target(None, ctx);
         }
         self.maybe_save(false);
     }
@@ -1131,9 +1467,189 @@ impl App {
             _ => self.active,
         };
         match self.current_dir_of(pi) {
-            Some(d) => self.transfer(files, d, false, ctx),
+            Some(d) => {
+                // 和檔案總管一樣：Ctrl＝複製、Shift＝移動、否則同磁碟移動／跨磁碟複製
+                let (ctrl, shift) = platform::modifiers_now().unwrap_or_else(|| ctx.input(|i| (i.modifiers.command || i.modifiers.ctrl, i.modifiers.shift)));
+                let mov = if ctrl {
+                    false
+                } else if shift {
+                    true
+                } else {
+                    files.first().map(|s| crate::pane::same_volume(s, &d)).unwrap_or(false)
+                };
+                let files: Vec<PathBuf> = files.into_iter().filter(|f| f.parent() != Some(d.as_path()) || !mov).collect();
+                if !files.is_empty() {
+                    self.transfer(files, d, mov, ctx);
+                }
+            }
             None => self.status = "請先進入要放入的資料夾".into(),
         }
+    }
+
+    /// 分頁拖曳：同列換順序、拖到另一側窗格
+    fn tab_drag(&mut self, ctx: &egui::Context) {
+        let Some(pl) = egui::DragAndDrop::payload::<TabDrag>(ctx) else { return };
+        let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) else { return };
+        let target = if self.s.dual && self.pane_rects[1].contains(pos) {
+            Some(1)
+        } else if self.pane_rects[0].contains(pos) {
+            Some(0)
+        } else {
+            None
+        };
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("tabdrop")));
+        let acc = theme::accent(&self.s);
+        let mut drop_at = None;
+        if let Some(tp) = target {
+            let pane = &self.panes[tp];
+            let idx = if pane.strip_rect.expand2(Vec2::new(0.0, 6.0)).contains(pos) { pane.insert_index(pos.x) } else { pane.tabs.len() };
+            let x = pane.tab_rects.get(idx).map(|r| r.left() - 1.0).or_else(|| pane.tab_rects.last().map(|r| r.right() + 1.0));
+            if let (Some(x), Some(r0)) = (x, pane.tab_rects.first()) {
+                painter.line_segment([Pos2::new(x, r0.top() + 2.0), Pos2::new(x, r0.bottom() - 2.0)], Stroke::new(3.0_f32, acc));
+            }
+            if tp != pl.pane {
+                painter.rect_stroke(self.pane_rects[tp].shrink(2.0), 8.0, Stroke::new(2.0_f32, acc.gamma_multiply(0.7)), egui::StrokeKind::Inside);
+            }
+            drop_at = Some((tp, idx));
+        }
+        if ctx.input(|i| i.pointer.any_released()) {
+            egui::DragAndDrop::clear_payload(ctx);
+            if let Some((tp, idx)) = drop_at {
+                self.move_tab(pl.pane, pl.idx, tp, idx);
+            }
+        }
+    }
+
+    pub fn move_tab(&mut self, fp: usize, fi: usize, tp: usize, ti: usize) {
+        if fi >= self.panes[fp].tabs.len() {
+            return;
+        }
+        if fp == tp {
+            let pane = &mut self.panes[fp];
+            let ti = if ti > fi { ti - 1 } else { ti }.min(pane.tabs.len() - 1);
+            if ti == fi {
+                return;
+            }
+            let t = pane.tabs.remove(fi);
+            pane.tabs.insert(ti, t);
+            pane.active = ti;
+            self.active = fp;
+            self.log_actions.push(format!("tab-move {}->{}", fi, ti));
+            return;
+        }
+        if self.panes[fp].tabs.len() <= 1 {
+            self.status = "窗格至少要保留一個分頁".into();
+            return;
+        }
+        let t = self.panes[fp].tabs.remove(fi);
+        let src = &mut self.panes[fp];
+        if src.active >= src.tabs.len() || src.active > fi {
+            src.active = src.active.saturating_sub(1).min(src.tabs.len() - 1);
+        }
+        let dst = &mut self.panes[tp];
+        let ti = ti.min(dst.tabs.len());
+        dst.tabs.insert(ti, t);
+        dst.active = ti;
+        self.active = tp;
+        self.log_actions.push(format!("tab-to-pane {}", tp));
+    }
+
+    /// 每個資料夾記住自己的檢視與排序（選用）
+    fn folder_views(&mut self) {
+        if !self.s.remember_folder_view {
+            return;
+        }
+        for pi in 0..2 {
+            let t = self.panes[pi].tab_mut();
+            if t.mode != Mode::Dir || t.loading {
+                continue;
+            }
+            let key = t.path.display().to_string().to_lowercase();
+            let cur = (t.view_mode, t.sort, t.desc);
+            if t.fv_path.as_ref() != Some(&t.path) {
+                // 剛進入資料夾：套用記住的設定
+                t.fv_path = Some(t.path.clone());
+                if let Some(fv) = self.s.folder_views.get(&key) {
+                    let want = (fv.view, sort_from(fv.sort), fv.desc);
+                    if want != cur {
+                        t.view_mode = want.0;
+                        t.sort = want.1;
+                        t.desc = want.2;
+                        t.mark_dirty();
+                    }
+                    t.fv_snap = Some(want);
+                } else {
+                    t.fv_snap = Some(cur);
+                }
+            } else if t.fv_snap != Some(cur) {
+                // 使用者改了檢視或排序：記下來
+                t.fv_snap = Some(cur);
+                self.s.folder_views.insert(key, crate::settings::FolderView { view: cur.0, sort: sort_code(cur.1), desc: cur.2 });
+                while self.s.folder_views.len() > 500 {
+                    let k = self.s.folder_views.keys().next().cloned().unwrap();
+                    self.s.folder_views.remove(&k);
+                }
+            }
+        }
+    }
+
+    /// 檔案工作進度列：進度、速度、剩餘時間、暫停、取消
+    fn job_panel(&mut self, ctx: &egui::Context) {
+        let Some(job) = &mut self.job else { return };
+        let queued = self.jobs.len();
+        egui::TopBottomPanel::bottom("jobs").frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(10, 4))).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let c = &job.ctl;
+                let done = c.done_bytes.load(Ordering::Relaxed);
+                let total = c.total_bytes.load(Ordering::Relaxed);
+                let paused = c.pause.load(Ordering::Relaxed);
+                let frac = if total > 0 { done as f32 / total as f32 } else { 0.0 };
+                let mut active = job.started.elapsed().saturating_sub(job.paused_total);
+                if let Some(ps) = job.paused_since {
+                    active = active.saturating_sub(ps.elapsed());
+                }
+                let (speed, eta) = fastfm_core::ops::speed_eta(done, total, active);
+                ui.label(egui::RichText::new(ph::ARROWS_LEFT_RIGHT).size(15.0));
+                ui.label(&job.label);
+                ui.add(egui::ProgressBar::new(frac).desired_width(220.0).show_percentage());
+                let cur = c.current.lock().map(|s| s.clone()).unwrap_or_default();
+                let mut info = format!("{} / {}", format_size(done), format_size(total));
+                if paused {
+                    info.push_str("・已暫停");
+                } else if speed > 0.0 {
+                    info.push_str(&format!("・{}/s", format_size(speed as u64)));
+                    if let Some(e) = eta {
+                        info.push_str(&format!("・剩餘約 {}", fmt_eta(e)));
+                    }
+                }
+                ui.weak(info);
+                if !cur.is_empty() {
+                    ui.weak(format!("・{}", cur));
+                }
+                if queued > 0 {
+                    ui.weak(format!("・另有 {} 個工作排隊", queued));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let x = ui.button(format!("{} 取消", ph::X));
+                    rec(|| "job.cancel".into(), x.rect);
+                    if x.clicked() {
+                        c.cancel.store(true, Ordering::Relaxed);
+                    }
+                    let pb = ui.button(if paused { format!("{} 繼續", ph::PLAY) } else { format!("{} 暫停", ph::PAUSE) });
+                    rec(|| "job.pause".into(), pb.rect);
+                    if pb.clicked() {
+                        c.pause.store(!paused, Ordering::Relaxed);
+                        if paused {
+                            if let Some(ps) = job.paused_since.take() {
+                                job.paused_total += ps.elapsed();
+                            }
+                        } else {
+                            job.paused_since = Some(Instant::now());
+                        }
+                    }
+                });
+            });
+        });
     }
 
     fn layout_panes(&mut self, ui: &mut egui::Ui, index: &Option<Arc<FileIndex>>, fs: Option<usize>, actions: &mut Vec<(usize, Action)>) {
@@ -1251,6 +1767,13 @@ impl App {
                 if self.cmd_button(ui, ph::TRASH, "刪除", format!("移到資源回收筒 ({})，會先確認", self.s.shortcut_text(Cmd::Delete)), has_sel, false, "delete") {
                     actions.push((pi, Action::Trash));
                 }
+                let undo_tip = match &self.undo {
+                    Some(u) => format!("復原：{} ({})", u.describe(), self.s.shortcut_text(Cmd::Undo)),
+                    None => "沒有可復原的動作".into(),
+                };
+                if self.cmd_button(ui, ph::ARROW_COUNTER_CLOCKWISE, "復原", undo_tip, self.undo.is_some(), false, "undo") {
+                    self.do_undo(ui.ctx());
+                }
                 ui.separator();
                 let sort_label = if self.s.show_button_text { format!("{}  排序  {}", ph::SORT_ASCENDING, ph::CARET_DOWN) } else { format!("{} {}", ph::SORT_ASCENDING, ph::CARET_DOWN) };
                 let r = ui.menu_button(egui::RichText::new(sort_label).size(font), |ui| {
@@ -1287,7 +1810,10 @@ impl App {
                     ui.checkbox(&mut self.s.show_nav, format!("{}  導覽窗格", ph::SIDEBAR));
                     ui.checkbox(&mut self.s.show_preview, format!("{}  預覽窗格", ph::EYE));
                     ui.checkbox(&mut self.s.dual, format!("{}  雙窗格", ph::SQUARE_SPLIT_HORIZONTAL));
-                    ui.checkbox(&mut self.s.show_hidden, format!("{}  隱藏的項目", ph::EYE_SLASH));
+                    let r = ui.checkbox(&mut self.s.show_hidden, format!("{}  隱藏的項目", ph::EYE_SLASH));
+                    rec(|| "menu.view.hidden".into(), r.rect);
+                    let r = ui.checkbox(&mut self.s.show_ext, format!("{}  副檔名", ph::FILE_TEXT));
+                    rec(|| "menu.view.ext".into(), r.rect);
                 });
                 rec(|| "cmd.view".into(), r.response.rect);
                 let tools_label = if self.s.show_button_text { format!("{}  工具  {}", ph::WRENCH, ph::CARET_DOWN) } else { format!("{} {}", ph::WRENCH, ph::CARET_DOWN) };
@@ -1370,8 +1896,15 @@ impl App {
                     ui.label(&t.status);
                     if !t.selected.is_empty() {
                         let sz: u64 = t.selected.iter().map(|&i| t.entries[i as usize].size).sum();
+                        let dirs = t.selected.iter().filter(|&&i| t.entries[i as usize].is_dir).count();
                         ui.separator();
-                        ui.label(format!("已選取 {} 項（{}）", t.selected.len(), format_size(sz)));
+                        let r = ui.label(format!(
+                            "已選取 {} 項・共 {}{}",
+                            t.selected.len(),
+                            format_size(sz),
+                            if dirs > 0 { format!("（{} 個資料夾未計入）", dirs) } else { String::new() }
+                        ));
+                        rec(|| "status.selection".into(), r.rect);
                     }
                 }
                 if let Some(b) = &self.busy {
@@ -1540,12 +2073,17 @@ impl App {
             }
             SettingsPage::Behavior => {
                 h(ui, "檔案");
-                ui.checkbox(&mut self.s.show_hidden, "顯示隱藏的項目");
+                ui.checkbox(&mut self.s.show_hidden, "顯示隱藏的項目（Ctrl+H）");
+                ui.checkbox(&mut self.s.show_ext, "顯示副檔名（Ctrl+Shift+H）");
+                let r = ui.checkbox(&mut self.s.remember_folder_view, "每個資料夾各自記住檢視與排序");
+                rec(|| "settings.remember_view".into(), r.rect);
                 let r = ui.checkbox(&mut self.s.auto_refresh, "資料夾內容變更時自動重新整理");
                 rec(|| "settings.auto_refresh".into(), r.rect);
                 ui.weak("刪除一律送到資源回收筒，並會先詢問確認。");
                 h(ui, "拖放");
-                ui.label("拖曳到另一個窗格或資料夾：同一磁碟預設移動、跨磁碟預設複製；按住 Ctrl＝複製、Shift＝移動。");
+                ui.label("拖曳到另一個窗格或資料夾（包含從檔案總管拖進來）：同一磁碟預設移動、跨磁碟預設複製；按住 Ctrl＝複製、Shift＝移動。");
+                h(ui, "復原");
+                ui.label("Ctrl+Z 可復原最後一次的移動、重新命名或新增資料夾（新資料夾只有在仍是空的時才會送到資源回收筒，並先確認）。");
                 h(ui, "滑鼠側鍵");
                 ui.label("後側鍵＝上一頁、前側鍵＝下一頁，作用在游標所在的窗格（不在窗格上時用目前窗格）。可在「快捷鍵」頁改綁或停用。");
             }
@@ -1609,6 +2147,7 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
+        self.conflict_dialog(ctx);
         if let Some(c) = &self.confirm {
             let (title, body) = match c {
                 Confirm::Trash { paths } => {
@@ -1623,6 +2162,7 @@ impl App {
                 }
                 Confirm::Rename => ("套用批次改名", "確定要套用預覽中的改名嗎？之後可按「復原上一次」還原。".to_string()),
                 Confirm::Reset => ("重設設定", "要把外觀、版面、欄位、快捷鍵與釘選全部還原成預設值嗎？".to_string()),
+                Confirm::Undo(r) => ("復原", format!("要復原「{}」嗎？\n空的新資料夾會被移到資源回收筒（可還原）。", r.describe())),
             };
             let mut yes = false;
             let mut no = false;
@@ -1659,6 +2199,7 @@ impl App {
                         self.status = self.rename_tool.msg.clone();
                         self.refresh_dirs(&dirs, ctx);
                     }
+                    Confirm::Undo(r) => self.run_undo(r, ctx),
                     Confirm::Reset => {
                         let panes = std::mem::take(&mut self.s.panes);
                         self.s = Settings { panes, ..Settings::default() };
@@ -1668,6 +2209,86 @@ impl App {
             } else if no {
                 self.confirm = None;
             }
+        }
+    }
+}
+
+fn fmt_eta(secs: f64) -> String {
+    let s = secs.round() as u64;
+    if s >= 3600 {
+        format!("{} 小時 {} 分", s / 3600, (s % 3600) / 60)
+    } else if s >= 60 {
+        format!("{} 分 {} 秒", s / 60, s % 60)
+    } else {
+        format!("{} 秒", s.max(1))
+    }
+}
+
+impl App {
+    #[cfg(test)]
+    pub fn job_running(&self) -> bool {
+        self.job.is_some() || !self.jobs.is_empty()
+    }
+    #[cfg(test)]
+    pub fn conflict_pending(&self) -> bool {
+        self.conflict.is_some()
+    }
+    #[cfg(test)]
+    pub fn preview(&self) -> &Preview {
+        &self.preview
+    }
+
+    /// 目標已有同名項目：取代（舊的送回收筒）／略過／保留兩者，可全部套用
+    fn conflict_dialog(&mut self, ctx: &egui::Context) {
+        let Some(c) = &mut self.conflict else { return };
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("dim2")));
+        painter.rect_filled(ctx.screen_rect(), 0.0, Color32::from_black_alpha(60));
+        let mut choice = None;
+        let name = c.dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let info = |p: &std::path::Path| -> String {
+            match std::fs::metadata(p) {
+                Ok(m) => {
+                    let t = m.modified().map(fastfm_core::util::unix_secs).unwrap_or(i64::MIN);
+                    format!("{}・{}", if m.is_dir() { "資料夾".to_string() } else { format_size(m.len()) }, fastfm_core::util::format_time(t, self.tz))
+                }
+                Err(_) => String::new(),
+            }
+        };
+        let (si, di) = (info(&c.src), info(&c.dst));
+        egui::Window::new("目的地已有同名項目").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).order(egui::Order::Foreground).show(ctx, |ui| {
+            ui.label(format!("「{}」已經存在於 {}", name, c.dst.parent().map(|p| p.display().to_string()).unwrap_or_default()));
+            egui::Grid::new("cfgrid").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                ui.weak("要放入的");
+                ui.label(si);
+                ui.end_row();
+                ui.weak("已存在的");
+                ui.label(di);
+                ui.end_row();
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                for (k, label, name) in [
+                    (Conflict::Replace, "取代（舊的送回收筒）", "replace"),
+                    (Conflict::Skip, "略過", "skip"),
+                    (Conflict::KeepBoth, "保留兩者", "keepboth"),
+                ] {
+                    let r = ui.add(egui::Button::new(label).min_size(Vec2::new(90.0, 30.0)));
+                    rec(|| format!("conflict.{}", name), r.rect);
+                    if r.clicked() {
+                        choice = Some(k);
+                    }
+                }
+            });
+            let r = ui.checkbox(&mut c.all, "其餘衝突全部套用相同選擇");
+            rec(|| "conflict.all".into(), r.rect);
+        });
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            choice = Some(Conflict::Skip);
+        }
+        if let Some(k) = choice {
+            let c = self.conflict.take().unwrap();
+            self.log_actions.push(format!("conflict {:?} all={}", k, c.all));
+            let _ = c.reply.send((k, c.all));
         }
     }
 }

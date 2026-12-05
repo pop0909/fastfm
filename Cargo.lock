@@ -781,6 +781,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "egui-phosphor",
+ "encoding_rs",
  "fastfm-core",
  "image",
  "memmap2",

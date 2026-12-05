@@ -90,6 +90,28 @@ pub struct Settings {
     pub active_pane: usize,
     /// 指令 id → 快捷鍵文字（例如 "Ctrl+Shift+N"）；空字串＝停用
     pub keys: BTreeMap<String, String>,
+    /// 顯示副檔名
+    pub show_ext: bool,
+    /// 大圖示的圖示大小（Ctrl+滾輪調整）
+    pub icon_size: f32,
+    /// 每個資料夾各自記住檢視與排序
+    pub remember_folder_view: bool,
+    pub folder_views: BTreeMap<String, FolderView>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(default)]
+pub struct FolderView {
+    pub view: ViewMode,
+    /// 0 名稱、1 修改日期、2 類型、3 大小
+    pub sort: u8,
+    pub desc: bool,
+}
+
+impl Default for FolderView {
+    fn default() -> Self {
+        FolderView { view: ViewMode::Details, sort: 0, desc: false }
+    }
 }
 
 impl Default for Settings {
@@ -115,6 +137,10 @@ impl Default for Settings {
             panes: vec![],
             active_pane: 0,
             keys: BTreeMap::new(),
+            show_ext: true,
+            icon_size: 72.0,
+            remember_folder_view: false,
+            folder_views: BTreeMap::new(),
         }
     }
 }
@@ -136,6 +162,7 @@ impl Settings {
         s.split = s.split.clamp(0.2, 0.8);
         s.nav_width = s.nav_width.clamp(120.0, 500.0);
         s.preview_width = s.preview_width.clamp(180.0, 900.0);
+        s.icon_size = s.icon_size.clamp(32.0, 256.0);
         s
     }
     pub fn save(&self) -> Result<(), String> {
@@ -193,10 +220,15 @@ pub enum Cmd {
     ViewDetails,
     ViewList,
     ViewGrid,
+    PrevTab,
+    ReopenTab,
+    Undo,
+    ToggleHidden,
+    ToggleExt,
 }
 
 impl Cmd {
-    pub const ALL: [Cmd; 26] = [
+    pub const ALL: [Cmd; 31] = [
         Cmd::NewTab,
         Cmd::CloseTab,
         Cmd::NextTab,
@@ -223,6 +255,11 @@ impl Cmd {
         Cmd::ViewDetails,
         Cmd::ViewList,
         Cmd::ViewGrid,
+        Cmd::PrevTab,
+        Cmd::ReopenTab,
+        Cmd::Undo,
+        Cmd::ToggleHidden,
+        Cmd::ToggleExt,
     ];
     pub fn id(&self) -> &'static str {
         match self {
@@ -252,6 +289,11 @@ impl Cmd {
             Cmd::ViewDetails => "view_details",
             Cmd::ViewList => "view_list",
             Cmd::ViewGrid => "view_grid",
+            Cmd::PrevTab => "prev_tab",
+            Cmd::ReopenTab => "reopen_tab",
+            Cmd::Undo => "undo",
+            Cmd::ToggleHidden => "toggle_hidden",
+            Cmd::ToggleExt => "toggle_ext",
         }
     }
     pub fn label(&self) -> &'static str {
@@ -282,6 +324,11 @@ impl Cmd {
             Cmd::ViewDetails => "詳細資料檢視",
             Cmd::ViewList => "清單檢視",
             Cmd::ViewGrid => "大圖示檢視",
+            Cmd::PrevTab => "上一個分頁",
+            Cmd::ReopenTab => "重新開啟關閉的分頁",
+            Cmd::Undo => "復原（移動／重新命名／新資料夾）",
+            Cmd::ToggleHidden => "顯示／隱藏隱藏的項目",
+            Cmd::ToggleExt => "顯示／隱藏副檔名",
         }
     }
     pub fn default_key(&self) -> &'static str {
@@ -312,6 +359,11 @@ impl Cmd {
             Cmd::ViewDetails => "Ctrl+Shift+6",
             Cmd::ViewList => "Ctrl+Shift+5",
             Cmd::ViewGrid => "Ctrl+Shift+2",
+            Cmd::PrevTab => "Ctrl+Shift+Tab",
+            Cmd::ReopenTab => "Ctrl+Shift+T",
+            Cmd::Undo => "Ctrl+Z",
+            Cmd::ToggleHidden => "Ctrl+H",
+            Cmd::ToggleExt => "Ctrl+Shift+H",
         }
     }
 }

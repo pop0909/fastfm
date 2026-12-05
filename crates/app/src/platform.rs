@@ -102,7 +102,7 @@ mod imp {
     use windows::Win32::System::DataExchange::*;
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_SHIFT};
 
     unsafe fn put(fmt: u32, bytes: &[u8]) -> bool {
         let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else { return false };
@@ -182,6 +182,14 @@ mod imp {
     /// Ctrl+V 是否按下（系統剪貼簿沒有文字時 egui 不會送出 Paste 事件，所以直接查鍵盤狀態）
     pub fn ctrl_v_down() -> bool {
         unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 && (GetAsyncKeyState(0x56) as u16 & 0x8000) != 0 }
+    }
+
+    /// 目前 Ctrl / Shift 是否按著（外部拖放進來時決定複製或移動）
+    pub fn modifiers_now() -> Option<(bool, bool)> {
+        unsafe {
+            let down = |vk: i32| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
+            Some((down(VK_CONTROL.0 as i32), down(VK_SHIFT.0 as i32)))
+        }
     }
 
     // ── 視窗外觀、Shell 右鍵選單、拖曳到外部、已知資料夾 ──
@@ -386,6 +394,9 @@ mod imp {
         false
     }
     pub fn style_window(_dark: bool) {}
+    pub fn modifiers_now() -> Option<(bool, bool)> {
+        None
+    }
     pub fn shell_menu(_p: &[PathBuf]) -> Result<(), String> {
         Err("只支援 Windows".into())
     }
@@ -443,6 +454,9 @@ pub fn get_clipboard_files() -> Option<(Vec<PathBuf>, bool)> {
 }
 pub fn ctrl_v_down() -> bool {
     imp::ctrl_v_down()
+}
+pub fn modifiers_now() -> Option<(bool, bool)> {
+    imp::modifiers_now()
 }
 /// 主視窗 HWND（Windows）；0＝未知
 #[allow(dead_code)]
