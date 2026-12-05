@@ -1,3 +1,4 @@
+use crate::filter::EntryFilter;
 use crate::listing::Entry;
 use regex::{Regex, RegexBuilder};
 use std::path::Path;
@@ -105,7 +106,20 @@ pub fn search_stream(
     max_results: u64,
     sink: &(dyn Fn(Vec<Entry>) + Sync),
 ) -> Result<SearchStats, String> {
+    search_stream_filtered(root, q, &EntryFilter::default(), cancel, max_results, sink)
+}
+
+/// 同 search_stream，另外套用大小／日期／類型／只要資料夾篩選。
+pub fn search_stream_filtered(
+    root: &Path,
+    q: &SearchQuery,
+    filter: &EntryFilter,
+    cancel: &AtomicBool,
+    max_results: u64,
+    sink: &(dyn Fn(Vec<Entry>) + Sync),
+) -> Result<SearchStats, String> {
     let matcher = Matcher::new(q)?;
+    let filtered = !filter.is_empty();
     let t0 = Instant::now();
     let scanned = AtomicU64::new(0);
     let matched = AtomicU64::new(0);
@@ -138,10 +152,15 @@ pub fn search_stream(
             }
             scanned.fetch_add(1, Ordering::Relaxed);
             let name = de.file_name().to_string_lossy();
-            if matcher.is_match(&name) {
+            let quick_ok = !filtered
+                || !de.file_type().map(|t| filter.quick_reject(t.is_dir())).unwrap_or(false);
+            if quick_ok && matcher.is_match(&name) {
                 if let Ok(md) = de.metadata() {
-                    local.buf.push(Entry::from_meta(de.path().to_path_buf(), &md));
-                    matched.fetch_add(1, Ordering::Relaxed);
+                    let e = Entry::from_meta(de.path().to_path_buf(), &md);
+                    if !filtered || filter.matches(&e) {
+                        local.buf.push(e);
+                        matched.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
             if local.buf.len() >= 256 {
