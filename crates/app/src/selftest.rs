@@ -1,0 +1,503 @@
+//! `fastfm.exe --selftest <資料夾>`：在真 Windows 上無介面地跑一次自我測試，結果寫進 <資料夾>\report.txt。
+//! 所有寫入都只在 <資料夾> 底下；不讀寫設定檔、不提權、不執行任何右鍵選單項目。
+#![allow(dead_code)]
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+struct Rep {
+    out: String,
+    file: PathBuf,
+    pass: usize,
+    fail: usize,
+}
+impl Rep {
+    fn line(&mut self, s: &str) {
+        self.out.push_str(s);
+        self.out.push_str("\r\n");
+        let _ = std::fs::write(&self.file, self.out.as_bytes());
+    }
+    fn check(&mut self, ok: bool, what: &str) {
+        if ok {
+            self.pass += 1;
+        } else {
+            self.fail += 1;
+        }
+        self.line(&format!("  [{}] {}", if ok { "PASS" } else { "FAIL" }, what));
+    }
+}
+
+fn ms(d: Duration) -> String {
+    format!("{:.1}ms", d.as_secs_f64() * 1000.0)
+}
+
+pub fn run(dir: &Path) -> i32 {
+    // 安全檢查：只接受名為 selftest 的資料夾
+    if dir.file_name().map(|n| n.to_string_lossy().to_lowercase()) != Some("selftest".into()) || !dir.is_dir() {
+        return 2;
+    }
+    let mut r = Rep { out: String::new(), file: dir.join("report.txt"), pass: 0, fail: 0 };
+    r.line(&format!("FastFM selftest {}  dir={}", env!("CARGO_PKG_VERSION"), dir.display()));
+    let work = dir.join("work");
+    let _ = std::fs::create_dir_all(&work);
+    let only = std::env::var("FASTFM_SELFTEST_ONLY").unwrap_or_default();
+    let want = |k: &str| only.is_empty() || only.split(',').any(|x| x == k);
+    type Sec = fn(&mut Rep, &Path, &Path);
+    let secs: [(&str, &str, Sec); 5] = [
+        ("bin", "1. 資源回收筒", t_bin),
+        ("preview", "2. 預覽", t_preview),
+        ("menu", "3. 原生右鍵選單（只列舉）", t_menu),
+        ("index", "4. 索引／搜尋", t_index),
+        ("ops", "5. 檔案操作", t_ops),
+    ];
+    for (k, title, f) in secs {
+        if !want(k) {
+            continue;
+        }
+        r.line(&format!("== {} ==", title));
+        let t = Instant::now();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut r, dir, &work)));
+        if let Err(e) = res {
+            let m = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+            r.check(false, &format!("panic: {}", m));
+        }
+        r.line(&format!("  ({})", ms(t.elapsed())));
+    }
+    r.line(&format!("TOTAL pass={} fail={}", r.pass, r.fail));
+    r.line("DONE");
+    if r.fail == 0 { 0 } else { 1 }
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let n = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+    n(a) == n(b)
+}
+
+// ───────── 1. 資源回收筒 ─────────
+fn t_bin(r: &mut Rep, _dir: &Path, work: &Path) {
+    let bdir = work.join("bin");
+    std::fs::create_dir_all(&bdir).unwrap();
+    let tag = std::process::id();
+    let bin = crate::recyclebin::bin();
+    let find = |name: &str| -> (Vec<fastfm_core::recycle::BinItem>, usize, Duration) {
+        let t = Instant::now();
+        let all = bin.list().unwrap_or_default();
+        let n = all.len();
+        (all.into_iter().filter(|i| i.name == name && same_dir(&i.original_parent, &bdir)).collect(), n, t.elapsed())
+    };
+    // 還原
+    let n1 = format!("吳回收測試_還原_{}.txt", tag);
+    let f1 = bdir.join(&n1);
+    std::fs::write(&f1, "restore me 吳").unwrap();
+    let t = Instant::now();
+    let tr = fastfm_core::fsops::trash_many(&[f1.clone()]);
+    r.check(tr.is_ok() && !f1.exists(), &format!("送回收筒 {} {:?} ({})", n1, tr.err(), ms(t.elapsed())));
+    let (items, total, el) = find(&n1);
+    r.check(items.len() == 1, &format!("回收筒清單找到 {} 筆（清單共 {} 筆，列出 {}）", items.len(), total, ms(el)));
+    if let Some(it) = items.first() {
+        r.line(&format!("    項目: name={} parent={} size={:?} deleted={}", it.name, it.original_parent.display(), it.size, it.deleted));
+        let t = Instant::now();
+        let rep = fastfm_core::recycle::restore_items(&*bin, &items, &|p: &Path| p.exists(), &mut |_, _| fastfm_core::ops::Conflict::Skip, &mut |_| Err("不該發生".into()), &|| false);
+        let back = std::fs::read_to_string(&f1).unwrap_or_default();
+        r.check(rep.errors.is_empty() && rep.restored.len() == 1 && back == "restore me 吳", &format!("還原回原位 restored={} errors={:?} ({})", rep.restored.len(), rep.errors, ms(t.elapsed())));
+        let (left, _, _) = find(&n1);
+        r.check(left.is_empty(), "還原後回收筒內不再有此項");
+    }
+    // 永久刪除單一項目
+    let n2 = format!("吳回收測試_永久刪除_{}.txt", tag);
+    let f2 = bdir.join(&n2);
+    std::fs::write(&f2, "purge me").unwrap();
+    let tr = fastfm_core::fsops::trash_many(&[f2.clone()]);
+    r.check(tr.is_ok() && !f2.exists(), &format!("送回收筒 {}", n2));
+    let (items, before, _) = find(&n2);
+    r.check(items.len() == 1, &format!("回收筒清單找到 {} 筆", items.len()));
+    if items.len() == 1 {
+        let t = Instant::now();
+        let pr = bin.purge(&items);
+        let (left, after, _) = find(&n2);
+        r.check(pr.is_ok() && left.is_empty() && after + 1 == before && !f2.exists(), &format!("永久刪除只刪這一筆：{:?}，清單 {}→{} 筆 ({})", pr.err(), before, after, ms(t.elapsed())));
+    }
+}
+
+// ───────── 2. 預覽 ─────────
+#[cfg(windows)]
+fn hidden_parent() -> isize {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            PCWSTR::null(),
+            WS_POPUP | WS_CLIPCHILDREN,
+            -32000,
+            -32000,
+            800,
+            600,
+            None,
+            None,
+            None,
+            None,
+        )
+        .map(|h| h.0 as isize)
+        .unwrap_or(0)
+    }
+}
+#[cfg(not(windows))]
+fn hidden_parent() -> isize {
+    0
+}
+fn pump(d: Duration) {
+    let t = Instant::now();
+    loop {
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::*;
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        }
+        if t.elapsed() >= d {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn builtin(p: &Path) -> (bool, String) {
+    use crate::preview::Kind;
+    match crate::preview::kind_of(p, false) {
+        Kind::Text => match std::fs::read(p) {
+            Ok(b) => {
+                let (s, enc) = fastfm_core::encoding::decode(&b);
+                (!s.is_empty(), format!("文字 {} 字元 編碼={} 首行={:?}", s.chars().count(), enc, s.lines().next().unwrap_or("")))
+            }
+            Err(e) => (false, e.to_string()),
+        },
+        Kind::Image => match std::fs::read(p).map_err(|e| e.to_string()).and_then(|b| image::load_from_memory(&b).map_err(|e| e.to_string())) {
+            Ok(i) => (true, format!("圖片 {}x{}", i.width(), i.height())),
+            Err(e) => (false, e),
+        },
+        Kind::Pdf => match crate::media::pdf_first_page(p, 600) {
+            Ok(pg) => (pg.w > 0 && pg.rgba.iter().any(|&b| b != 255), format!("PDF 第一頁 {}x{} 共 {} 頁", pg.w, pg.h, pg.pages)),
+            Err(e) => (false, e),
+        },
+        Kind::Audio => {
+            let props = crate::media::audio_props(p);
+            let pl = crate::media::Player::open(p).map(|pl| pl.length_ms());
+            (!props.is_empty() || pl.is_ok(), format!("音訊屬性 {:?} 播放器 {:?}", props, pl))
+        }
+        k => (true, format!("內建類型 {:?}（無內建預覽，交給預覽處理常式／縮圖）", k)),
+    }
+}
+
+fn t_preview(r: &mut Rep, dir: &Path, _work: &Path) {
+    let assets = dir.join("assets");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&assets).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+    files.sort();
+    r.check(!files.is_empty(), &format!("測試檔 {} 個", files.len()));
+    let parent = hidden_parent();
+    crate::platform::HWND_VAL.store(parent, std::sync::atomic::Ordering::Relaxed);
+    r.check(parent != 0, "建立隱藏父視窗（畫面外、不顯示）");
+    let mut host = crate::prevhost::PrevHost::default();
+    for p in files {
+        let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        r.line(&format!("  - {}", name));
+        let t = Instant::now();
+        let (ok, msg) = builtin(&p);
+        r.check(ok, &format!("內建預覽：{} ({})", msg, ms(t.elapsed())));
+        let t = Instant::now();
+        let th = crate::platform::shell_thumbnail(&p, 256);
+        r.line(&format!("    Shell 縮圖：{} ({})", th.as_ref().map(|t| format!("{}x{}", t.w, t.h)).unwrap_or("無".into()), ms(t.elapsed())));
+        match host.handler_for(&ext) {
+            None => r.line("    預覽處理常式：無（此副檔名沒註冊）"),
+            Some(clsid) => {
+                let t = Instant::now();
+                let mut st;
+                loop {
+                    st = host.show(&p, &clsid, [0, 0, 640, 480]);
+                    if st != crate::prevhost::HostState::Loading {
+                        break;
+                    }
+                    pump(Duration::from_millis(30));
+                }
+                let el = t.elapsed();
+                r.check(st == crate::prevhost::HostState::Ready, &format!("預覽處理常式 {} → {:?} ({})", clsid, st, ms(el)));
+                host.hide();
+                pump(Duration::from_millis(400));
+            }
+        }
+    }
+    // 讓殘留的 Session 收尾
+    pump(Duration::from_secs(3));
+    host.hide();
+    pump(Duration::from_millis(500));
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(windows::Win32::Foundation::HWND(parent as *mut _));
+    }
+    crate::platform::HWND_VAL.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+// ───────── 3. 右鍵選單 ─────────
+fn t_menu(r: &mut Rep, _dir: &Path, work: &Path) {
+    let mdir = work.join("menu");
+    std::fs::create_dir_all(&mdir).unwrap();
+    let f = mdir.join("吳選單測試.txt");
+    std::fs::write(&f, "menu").unwrap();
+    for (ext, label) in [(false, "一般"), (true, "Shift 延伸")] {
+        let t = Instant::now();
+        match crate::platform::shell_menu_items(&[f.clone()], ext) {
+            Ok(items) => {
+                let verbs: Vec<&str> = items.iter().map(|(_, v)| v.as_str()).filter(|v| !v.is_empty()).collect();
+                r.check(!items.is_empty(), &format!("{}：{} 個項目，有動詞 {} 個 ({})", label, items.len(), verbs.len(), ms(t.elapsed())));
+                for (tx, v) in &items {
+                    r.line(&format!("      {}  [{}]", tx, v));
+                }
+                if !ext {
+                    r.check(verbs.iter().any(|v| v.eq_ignore_ascii_case("properties")), "含「內容」(properties)");
+                }
+            }
+            Err(e) => r.check(false, &format!("{}：{}", label, e)),
+        }
+    }
+    let t = Instant::now();
+    match crate::platform::shell_menu_items(&[mdir.clone()], false) {
+        Ok(items) => r.check(!items.is_empty(), &format!("資料夾：{} 個項目 ({})", items.len(), ms(t.elapsed()))),
+        Err(e) => r.check(false, &format!("資料夾：{}", e)),
+    }
+    r.line("    （只呼叫 QueryContextMenu 列舉，沒有呼叫 InvokeCommand）");
+}
+
+// ───────── 4. 索引 ─────────
+fn t_index(r: &mut Rep, dir: &Path, work: &Path) {
+    use fastfm_core::search::{MatchMode, SearchQuery};
+    let root = dir.parent().unwrap().to_path_buf();
+    let many = work.join("many");
+    let n_dirs = 100;
+    let per = 300;
+    let t = Instant::now();
+    let mut wu = 0;
+    for d in 0..n_dirs {
+        let sub = many.join(format!("目錄{:03}", d));
+        std::fs::create_dir_all(&sub).unwrap();
+        for i in 0..per {
+            let k = d * per + i;
+            let name = if k % 10 == 0 { wu += 1; format!("吳測試_{:05}.txt", k) } else { format!("file_{:05}.dat", k) };
+            std::fs::File::create(sub.join(name)).unwrap();
+        }
+    }
+    r.line(&format!("    建立 {} 個空檔（含 {} 個「吳」）{}", n_dirs * per, wu, ms(t.elapsed())));
+    let cfg = crate::idxsvc::IndexCfg { enabled: true, lazy: false, roots: vec![root.clone()], excludes: vec![], use_mft: false, file: dir.join("idx").join("files.idx") };
+    std::fs::create_dir_all(dir.join("idx")).unwrap();
+    let ctx = eframe::egui::Context::default();
+    let mut svc = crate::idxsvc::IndexSvc::new(cfg);
+    let t = Instant::now();
+    svc.start(&ctx, true);
+    while !svc.is_ready() && t.elapsed() < Duration::from_secs(120) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let build = t.elapsed();
+    let st = svc.status();
+    r.check(svc.is_ready(), &format!("建立索引（root={}）：{} 項，{}（status.last_ms={} how={} watching={}）", root.display(), st.items, ms(build), st.last_ms, st.how, st.watching));
+    let h = svc.handle();
+    let search = |pat: &str, mode: MatchMode| -> (usize, Vec<String>, Duration) {
+        let g = h.shared.read().unwrap();
+        let q = SearchQuery { pattern: pat.into(), mode, case_sensitive: false };
+        let o = g.search(&q, None, &fastfm_core::filter::EntryFilter::default(), 200, &AtomicBool::new(false)).unwrap();
+        (o.total, o.ents.iter().map(|e| e.name().into_owned()).collect(), o.elapsed)
+    };
+    for (pat, mode, want) in [("吳測試", MatchMode::Substring, Some(wu)), ("file_29999", MatchMode::Substring, Some(1)), ("吳", MatchMode::Substring, None), (r"^file_0\d{4}\.dat$", MatchMode::Regex, None), ("file_*.dat", MatchMode::Substring, Some(n_dirs * per - wu))] {
+        let mut times = vec![];
+        let mut tot = 0;
+        for _ in 0..5 {
+            let (n, _, el) = search(pat, mode);
+            tot = n;
+            times.push(el);
+        }
+        times.sort();
+        let ok = want.map(|w| tot == w).unwrap_or(tot > 0);
+        r.check(ok, &format!("搜尋 {:?} {:?}：{} 筆，中位數 {}（最快 {}，最慢 {}）", pat, mode, tot, ms(times[2]), ms(times[0]), ms(times[4])));
+    }
+    // 增量：新增／改名／刪除
+    let wait = |pat: &str, want: usize| -> Option<Duration> {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(10) {
+            if search(pat, MatchMode::Substring).0 == want {
+                return Some(t.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
+    };
+    let tag = std::process::id();
+    let a = many.join(format!("吳新增_{}.txt", tag));
+    std::fs::write(&a, "x").unwrap();
+    let l = wait(&format!("吳新增_{}", tag), 1);
+    r.check(l.is_some(), &format!("新增檔案後搜尋得到：{:?}", l.map(ms)));
+    let b = many.join(format!("吳改名_{}.txt", tag));
+    std::fs::rename(&a, &b).unwrap();
+    let l1 = wait(&format!("吳改名_{}", tag), 1);
+    let l2 = wait(&format!("吳新增_{}", tag), 0);
+    r.check(l1.is_some() && l2.is_some(), &format!("改名後新名出現 {:?}、舊名消失 {:?}", l1.map(ms), l2.map(ms)));
+    std::fs::remove_file(&b).unwrap();
+    let l = wait(&format!("吳改名_{}", tag), 0);
+    r.check(l.is_some(), &format!("刪除後搜尋不到：{:?}", l.map(ms)));
+    let nd = many.join(format!("吳新資料夾_{}", tag));
+    std::fs::create_dir(&nd).unwrap();
+    for i in 0..50 {
+        std::fs::File::create(nd.join(format!("吳批次_{}_{}.txt", tag, i))).unwrap();
+    }
+    let l = wait(&format!("吳批次_{}_", tag), 50);
+    r.check(l.is_some(), &format!("新資料夾內 50 檔全進索引：{:?}", l.map(ms)));
+    std::fs::remove_dir_all(&nd).unwrap();
+    let l = wait(&format!("吳批次_{}_", tag), 0);
+    r.check(l.is_some(), &format!("整個資料夾刪除後全消失：{:?}", l.map(ms)));
+    let t = Instant::now();
+    svc.stop();
+    r.line(&format!("    停止索引服務 {}；索引檔 {} bytes", ms(t.elapsed()), std::fs::metadata(dir.join("idx").join("files.idx")).map(|m| m.len()).unwrap_or(0)));
+    let t = Instant::now();
+    let _ = std::fs::remove_dir_all(&many);
+    r.line(&format!("    刪除測試檔 {}", ms(t.elapsed())));
+}
+
+// ───────── 5. 檔案操作 ─────────
+struct AclGuard(PathBuf);
+impl Drop for AclGuard {
+    fn drop(&mut self) {
+        let _ = icacls(&self.0, &["/remove:d", "*S-1-1-0"]);
+    }
+}
+fn icacls(p: &Path, a: &[&str]) -> Result<String, String> {
+    let mut c = std::process::Command::new("icacls");
+    c.arg(p).args(a);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let o = c.output().map_err(|e| e.to_string())?;
+    if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).into_owned()) } else { Err(format!("{:?}", o.status)) }
+}
+
+fn t_ops(r: &mut Rep, dir: &Path, work: &Path) {
+    use fastfm_core::fsops;
+    let o = work.join("ops");
+    std::fs::create_dir_all(&o).unwrap();
+    let nf = fsops::new_folder(&o);
+    r.check(nf.as_ref().map(|p| p.is_dir()).unwrap_or(false), &format!("新資料夾 {:?}", nf));
+    let nf2 = fsops::new_folder(&o);
+    r.check(nf2.as_ref().map(|p| p.is_dir() && Some(p) != nf.as_ref().ok()).unwrap_or(false), &format!("再建一個不撞名 {:?}", nf2.map(|p| p.file_name().unwrap().to_string_lossy().into_owned())));
+    let src = o.join("來源");
+    let dst = o.join("目的地");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+    let f = src.join("中文檔_吳.txt");
+    std::fs::write(&f, "內容 吳 123").unwrap();
+    let c = fsops::copy_into(&f, &dst);
+    r.check(c.as_ref().map(|p| std::fs::read_to_string(p).unwrap_or_default() == "內容 吳 123").unwrap_or(false) && f.exists(), &format!("複製中文檔名 {:?}", c));
+    let c2 = fsops::copy_into(&f, &dst);
+    r.check(c2.as_ref().map(|p| p.exists() && Some(p) != c.as_ref().ok()).unwrap_or(false), &format!("同名再複製自動改名 {:?}", c2.map(|p| p.file_name().unwrap().to_string_lossy().into_owned())));
+    let rn = fsops::rename_one(&f, "改名後_吳.txt");
+    r.check(rn.as_ref().map(|p| p.exists()).unwrap_or(false) && !f.exists(), &format!("改名 {:?}", rn));
+    let bad = fsops::rename_one(&src.join("改名後_吳.txt"), "不合法:名稱?.txt");
+    r.check(bad.is_err(), &format!("不合法檔名被擋 {:?}", bad.err()));
+    let mv = fsops::move_into(&src.join("改名後_吳.txt"), &dst);
+    r.check(mv.as_ref().map(|p| p.exists()).unwrap_or(false) && !src.join("改名後_吳.txt").exists(), &format!("移動 {:?}", mv));
+    // 用 GUI 實際走的 ops::transfer 複製整個資料夾
+    let tree = o.join("樹狀");
+    for i in 0..20 {
+        let d = tree.join(format!("子{}", i % 4));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(format!("吳_{}.bin", i)), vec![i as u8; 1024 * (i + 1)]).unwrap();
+    }
+    let ctl = fastfm_core::ops::OpCtl::default();
+    let t = Instant::now();
+    let rep = fastfm_core::ops::transfer(&[tree.clone()], &dst, false, &ctl, &mut |_, _| fastfm_core::ops::Conflict::Skip);
+    let copied = fastfm_core::ops::measure(&dst.join("樹狀"));
+    r.check(rep.errors.is_empty() && copied == fastfm_core::ops::measure(&tree), &format!("transfer 複製資料夾：{:?} errors={:?} ({})", copied, rep.errors, ms(t.elapsed())));
+    let rep = fastfm_core::ops::transfer(&[dst.join("樹狀")], &src, true, &ctl, &mut |_, _| fastfm_core::ops::Conflict::Skip);
+    r.check(rep.errors.is_empty() && src.join("樹狀").is_dir() && !dst.join("樹狀").exists(), &format!("transfer 移動資料夾 errors={:?}", rep.errors));
+    // 長路徑
+    let mut lp = o.join("長路徑");
+    while lp.as_os_str().len() < 300 {
+        lp = lp.join("很長的資料夾名稱_吳_abcdefghijklmnopqrstuvwxyz0123456789");
+    }
+    let mk = std::fs::create_dir_all(&lp);
+    r.check(mk.is_ok(), &format!("建立長路徑（{} 字元）{:?}", lp.as_os_str().len(), mk.err()));
+    let lf = lp.join("長路徑檔案_吳.txt");
+    let w = std::fs::write(&lf, "long");
+    r.check(w.is_ok(), &format!("長路徑寫檔 {:?}", w.err()));
+    let lc = fsops::copy_into(&lf, &dst);
+    r.check(lc.is_ok(), &format!("從長路徑複製出來 {:?}", lc.err()));
+    let lc2 = fsops::copy_into(&dst.join("長路徑檔案_吳.txt"), &lp);
+    r.check(lc2.is_ok(), &format!("複製進長路徑（同名改名）{:?}", lc2.as_ref().err()));
+    let lr = fsops::rename_one(&lf, "長路徑改名_吳.txt");
+    r.check(lr.is_ok(), &format!("長路徑改名 {:?}", lr.err()));
+    let lnf = fsops::new_folder(&lp);
+    r.check(lnf.is_ok(), &format!("長路徑新資料夾 {:?}", lnf.err()));
+    let top = o.join("長路徑");
+    let t = Instant::now();
+    let rep = fastfm_core::ops::transfer(&[top.clone()], &dst, false, &ctl, &mut |_, _| fastfm_core::ops::Conflict::Skip);
+    r.check(rep.errors.is_empty() && fastfm_core::ops::measure(&dst.join("長路徑")) == fastfm_core::ops::measure(&top), &format!("transfer 複製整個長路徑樹 errors={:?} ({})", rep.errors, ms(t.elapsed())));
+    let ent = fastfm_core::listing::list_dir(&lp).map(|v| v.len());
+    r.line(&format!("    列出長路徑資料夾：{:?}", ent));
+    // 存取被拒
+    let den = o.join("拒絕寫入");
+    std::fs::create_dir_all(&den).unwrap();
+    std::fs::write(den.join("已存在.txt"), "x").unwrap();
+    let acl = icacls(&den, &["/deny", "*S-1-1-0:(W)"]);
+    r.check(acl.is_ok(), &format!("icacls 對 {} 設 Everyone 拒絕寫入 {:?}", den.display(), acl.err()));
+    let _g = AclGuard(den.clone());
+    let probe = std::fs::write(den.join("probe.txt"), "x");
+    r.check(probe.as_ref().err().map(fastfm_core::elevate::is_denied_io).unwrap_or(false), &format!("直接寫入被拒：{:?}", probe.err()));
+    let src_f = dst.join(mv.as_ref().map(|p| p.file_name().unwrap().to_os_string()).unwrap_or_default());
+    let c = fsops::copy_into(&src_f, &den);
+    r.check(c.as_ref().err().map(|e| fastfm_core::elevate::is_denied_msg(e)).unwrap_or(false), &format!("copy_into 回傳存取被拒：{:?}", c));
+    let n = fsops::new_folder(&den);
+    r.check(n.as_ref().err().map(|e| fastfm_core::elevate::is_denied_msg(e)).unwrap_or(false), &format!("new_folder 回傳存取被拒：{:?}", n));
+    let rn = fsops::rename_one(&den.join("已存在.txt"), "改名.txt");
+    r.line(&format!("    在拒絕寫入資料夾內改名：{:?}（denied={}）", rn, rn.as_ref().err().map(|e| fastfm_core::elevate::is_denied_msg(e)).unwrap_or(false)));
+    let mut asked = vec![];
+    let rep = fastfm_core::ops::transfer_ex(&[src_f.clone(), src.join("樹狀")], &den, false, &ctl, &mut |_, _| fastfm_core::ops::Conflict::Skip, &mut |ops| {
+        asked.push(ops.len());
+        fastfm_core::elevate::Denied::Elevate
+    });
+    r.check(rep.elevate.len() == 2 && rep.errors.is_empty(), &format!("transfer_ex 存取被拒 → 問使用者 {:?} 次，產生 {} 個提權操作，errors={:?}", asked, rep.elevate.len(), rep.errors));
+    for op in &rep.elevate {
+        r.line(&format!("      {}", op.describe()));
+    }
+    let job = fastfm_core::elevate::ElevJob::new(rep.elevate.clone());
+    let jp = dir.join("elev-job.json");
+    let js = fastfm_core::elevate::to_json(&job);
+    std::fs::write(&jp, &js).unwrap();
+    let back = std::fs::read_to_string(&jp).map_err(|e| e.to_string()).and_then(|s| fastfm_core::elevate::from_json(&s));
+    r.check(back.as_ref().map(|j| j.ops == job.ops).unwrap_or(false), &format!("提權工作檔寫入 {} ({} bytes) 並可讀回", jp.display(), js.len()));
+    r.check(!fastfm_core::elevate::job_path_allowed(&jp), "提權輔助程式拒絕執行暫存資料夾以外的工作檔（安全檢查）");
+    let mut sk = 0;
+    let rep = fastfm_core::ops::transfer_ex(&[src_f.clone()], &den, false, &ctl, &mut |_, _| fastfm_core::ops::Conflict::Skip, &mut |_| {
+        sk += 1;
+        fastfm_core::elevate::Denied::Skip
+    });
+    r.check(rep.denied_skipped == 1 && rep.elevate.is_empty(), &format!("選「略過」→ denied_skipped={}", rep.denied_skipped));
+    r.line("    （沒有呼叫 runas / UAC）");
+    drop(_g);
+    let probe = std::fs::write(den.join("probe.txt"), "x");
+    r.check(probe.is_ok(), &format!("ACL 已還原，可再寫入 {:?}", probe.err()));
+    let _ = std::fs::remove_dir_all(&o);
+    r.check(!o.exists(), "清掉 ops 測試資料夾");
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn refuses_dirs_not_named_selftest() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(super::run(d.path()), 2);
+        assert!(!d.path().join("report.txt").exists());
+        assert_eq!(super::run(&d.path().join("selftest")), 2); // 不存在
+    }
+}

@@ -22,6 +22,7 @@ mod winshell;
 mod prevhost;
 mod idxsvc;
 mod elevated;
+mod selftest;
 
 use eframe::egui;
 
@@ -38,6 +39,12 @@ pub fn log(msg: &str) {
 }
 
 fn main() -> eframe::Result<()> {
+    {
+        let a: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        if a.len() == 3 && a[1] == "--selftest" {
+            std::process::exit(selftest::run(std::path::Path::new(&a[2])));
+        }
+    }
     let args = args::parse_args();
     if let Some(cmd) = &args.default_fm {
         std::process::exit(fmreg::cli(cmd));

@@ -289,6 +289,54 @@ mod imp {
         }
     }
 
+    /// 列出原生右鍵選單的項目（文字, 動詞），只查詢不執行任何項目（自我測試用）
+    pub fn shell_menu_items(paths: &[PathBuf], extended: bool) -> Result<Vec<(String, String)>, String> {
+        use windows::Win32::UI::WindowsAndMessaging as wm;
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let (arr, pidls) = item_array(paths).ok_or("無法取得項目")?;
+            let r = (|| -> Result<Vec<(String, String)>, String> {
+                let cm: IContextMenu = arr.BindToHandler(None, &BHID_SFUIObject).map_err(|e| e.to_string())?;
+                let menu = wm::CreatePopupMenu().map_err(|e| e.to_string())?;
+                let flags = if extended { CMF_NORMAL | CMF_EXTENDEDVERBS } else { CMF_NORMAL };
+                cm.QueryContextMenu(menu, 0, 1, 0x7FFF, flags).map_err(|e| e.to_string())?;
+                let mut out = vec![];
+                fn walk(cm: &IContextMenu, m: wm::HMENU, depth: usize, out: &mut Vec<(String, String)>) {
+                    unsafe {
+                        let n = wm::GetMenuItemCount(m);
+                        for i in 0..n.max(0) {
+                            let mut buf = [0u16; 256];
+                            let len = wm::GetMenuStringW(m, i as u32, Some(&mut buf), wm::MF_BYPOSITION);
+                            let text = String::from_utf16_lossy(&buf[..len.max(0) as usize]).replace('&', "");
+                            let sub = wm::GetSubMenu(m, i);
+                            let id = wm::GetMenuItemID(m, i);
+                            let mut verb = String::new();
+                            if sub.is_invalid() && id != u32::MAX && id >= 1 {
+                                let mut vb = [0u16; 128];
+                                if cm.GetCommandString((id - 1) as usize, GCS_VERBW, None, windows::core::PSTR(vb.as_mut_ptr() as *mut u8), vb.len() as u32).is_ok() {
+                                    let e = vb.iter().position(|&c| c == 0).unwrap_or(0);
+                                    verb = String::from_utf16_lossy(&vb[..e]);
+                                }
+                            }
+                            if text.is_empty() && verb.is_empty() {
+                                continue; // 分隔線
+                            }
+                            out.push((format!("{}{}", "  ".repeat(depth), text), verb));
+                            if !sub.is_invalid() && depth < 3 {
+                                walk(cm, sub, depth + 1, out);
+                            }
+                        }
+                    }
+                }
+                walk(&cm, menu, 0, &mut out);
+                let _ = wm::DestroyMenu(menu);
+                Ok(out)
+            })();
+            free_pidls(pidls);
+            r
+        }
+    }
+
     /// 以 Shell 動詞執行（例如 "properties"）
     pub fn shell_verb(paths: &[PathBuf], verb: &str) -> Result<(), String> {
         unsafe {
@@ -400,6 +448,9 @@ mod imp {
     pub fn shell_menu(_p: &[PathBuf]) -> Result<(), String> {
         Err("只支援 Windows".into())
     }
+    pub fn shell_menu_items(_p: &[PathBuf], _e: bool) -> Result<Vec<(String, String)>, String> {
+        Err("只有 Windows 有".into())
+    }
     pub fn shell_verb(_p: &[PathBuf], _v: &str) -> Result<(), String> {
         Err("只支援 Windows".into())
     }
@@ -466,6 +517,10 @@ pub fn style_window(dark: bool) {
 }
 pub fn shell_menu(p: &[PathBuf]) -> Result<(), String> {
     imp::shell_menu(p)
+}
+#[allow(dead_code)]
+pub fn shell_menu_items(p: &[PathBuf], extended: bool) -> Result<Vec<(String, String)>, String> {
+    imp::shell_menu_items(p, extended)
 }
 pub fn shell_verb(p: &[PathBuf], verb: &str) -> Result<(), String> {
     imp::shell_verb(p, verb)
