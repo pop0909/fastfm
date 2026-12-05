@@ -18,6 +18,8 @@ pub struct Args {
     pub single: bool,
     /// 不開視窗，只設定/還原預設檔案管理器
     pub default_fm: Option<String>,
+    /// 提權輔助模式：執行工作檔後結束（由主程式透過 UAC 啟動）
+    pub elevated_op: Option<PathBuf>,
 }
 
 pub const THIS_PC_CLSID: &str = "{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
@@ -76,9 +78,19 @@ fn percent_decode(s: &str) -> String {
 
 pub fn parse_args_from<I: IntoIterator<Item = String>>(it: I) -> Args {
     let mut a = Args::default();
+    let mut want_job = false;
     for s in it {
         let lower = s.to_ascii_lowercase();
-        if let Some(v) = s.strip_prefix("--right=") {
+        if want_job {
+            want_job = false;
+            a.elevated_op = Some(PathBuf::from(s.trim_matches('"')));
+            continue;
+        }
+        if s == "--elevated-op" {
+            want_job = true;
+        } else if let Some(v) = s.strip_prefix("--elevated-op=") {
+            a.elevated_op = Some(PathBuf::from(v.trim_matches('"')));
+        } else if let Some(v) = s.strip_prefix("--right=") {
             a.right = Some(normalize_path(v));
         } else if let Some(v) = s.strip_prefix("--select=") {
             a.select = Some(v.into());
@@ -135,6 +147,10 @@ mod tests {
         assert_eq!(a.default_fm.as_deref(), Some("on"));
         assert_eq!(p(&[]), Args::default());
         assert!(p(&["--unknown"]).left.is_none());
+        let e = p(&["--elevated-op", "C:\\Temp\\fastfm-elev-1.json"]);
+        assert_eq!(e.elevated_op, Some(PathBuf::from("C:\\Temp\\fastfm-elev-1.json")));
+        assert!(e.left.is_none(), "工作檔路徑不能被當成要開的資料夾");
+        assert_eq!(p(&["--elevated-op=\"/tmp/a.json\""]).elevated_op, Some(PathBuf::from("/tmp/a.json")));
     }
 
     #[test]

@@ -4,7 +4,7 @@ use super::*;
 use crate::testhook;
 use egui::{Event, PointerButton, Pos2, RawInput, Rect};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use fastfm_core::filter::KindCat;
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -56,7 +56,7 @@ impl H {
     fn settle(&mut self) {
         for _ in 0..300 {
             self.frame(vec![]);
-            if self.app.conflict_pending() {
+            if self.app.conflict_pending() || self.app.admin_pending() {
                 break;
             }
             let busy = self.app.panes.iter().any(|p| p.tabs.iter().any(|t| t.loading)) || self.app.ops_rx.is_some() || (self.app.job_running() && !self.app.job_start_paused);
@@ -1559,4 +1559,197 @@ fn index_follows_file_changes_and_settings_page() {
     h.wait_until(|h| !h.app.idx.running());
     assert!(!h.app.idx.is_ready());
     h.app.idx.stop();
+}
+
+// ───────────── 系統管理員權限提示 ─────────────
+
+#[cfg(unix)]
+fn set_mode(p: &Path, m: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+}
+
+#[cfg(unix)]
+fn protected() -> (tempfile::TempDir, std::path::PathBuf) {
+    let t = tempfile::tempdir().unwrap();
+    let prot = t.path().join("Program Files");
+    std::fs::create_dir(&prot).unwrap();
+    std::fs::write(prot.join("舊設定.ini"), "x").unwrap();
+    std::fs::write(prot.join("setup.exe"), "MZ").unwrap();
+    set_mode(&prot, 0o555);
+    (t, prot)
+}
+
+#[cfg(unix)]
+fn fake_elev(allow: bool, unlock: Option<std::path::PathBuf>) -> Arc<crate::elevated::FakeElevator> {
+    Arc::new(crate::elevated::FakeElevator {
+        allow,
+        before: Box::new(move || {
+            if let Some(p) = &unlock {
+                set_mode(p, 0o755);
+            }
+        }),
+        calls: Mutex::new(vec![]),
+    })
+}
+
+#[cfg(unix)]
+fn copy_two_into(h: &mut H) {
+    h.click("p0.item.file00.txt");
+    h.mods = Modifiers::CTRL | Modifiers::COMMAND;
+    h.click("p0.item.file01.txt");
+    h.key(Key::C);
+    h.mods = Modifiers::NONE;
+    let bg = h.rect("p1.bg");
+    h.click_at(Pos2::new(bg.center().x, bg.bottom() - 10.0), PointerButton::Primary);
+    h.keym(Modifiers::CTRL | Modifiers::COMMAND, Key::V);
+    h.settle();
+}
+
+#[cfg(unix)]
+#[test]
+fn admin_prompt_copy_continue_all_runs_one_elevation() {
+    let d = data();
+    let (_t, prot) = protected();
+    if std::fs::write(prot.join("probe"), "").is_ok() {
+        return; // root 無法模擬
+    }
+    let mut h = H::new(d.path(), &prot);
+    let fe = fake_elev(true, Some(prot.clone()));
+    h.app.elevator = fe.clone();
+    copy_two_into(&mut h);
+    assert!(h.app.admin_pending(), "存取被拒要先詢問，不能自動提權；status={}", h.app.status);
+    assert!(fe.calls.lock().unwrap().is_empty(), "按繼續前不能提權");
+    let _ = h.rect("admin.skip");
+    let _ = h.rect("admin.cancel");
+    h.click("admin.all");
+    h.click("admin.continue");
+    h.settle();
+    h.wait_until(|h| !h.app.job_running());
+    h.settle();
+    assert_eq!(fe.calls.lock().unwrap().len(), 1, "套用全部＝只跳一次 UAC");
+    assert_eq!(fe.calls.lock().unwrap()[0].ops.len(), 2);
+    assert!(prot.join("file00.txt").exists() && prot.join("file01.txt").exists());
+    assert!(h.app.status.contains("以系統管理員身分"), "{}", h.app.status);
+    // 目標窗格重新整理後看得到
+    h.wait_until(|h| h.tab(1).entries.iter().any(|e| e.name() == "file01.txt"));
+    assert!(h.tab(1).entries.iter().any(|e| e.name() == "file01.txt"));
+}
+
+#[cfg(unix)]
+#[test]
+fn admin_prompt_uac_no_skip_and_cancel() {
+    let d = data();
+    let (_t, prot) = protected();
+    if std::fs::write(prot.join("probe"), "").is_ok() {
+        return;
+    }
+    let mut h = H::new(d.path(), &prot);
+    // 1. UAC 按「否」→ 視為取消並說明
+    let fe = fake_elev(false, None);
+    h.app.elevator = fe.clone();
+    copy_two_into(&mut h);
+    h.click("admin.all");
+    h.click("admin.continue");
+    h.settle();
+    h.wait_until(|h| !h.app.job_running());
+    assert_eq!(fe.calls.lock().unwrap().len(), 1);
+    assert!(h.app.status.contains("選了「否」"), "{}", h.app.status);
+    assert!(!prot.join("file00.txt").exists());
+    // 2. 略過第一項、第二項再問一次後取消
+    let fe2 = fake_elev(true, Some(prot.clone()));
+    h.app.elevator = fe2.clone();
+    copy_two_into(&mut h);
+    h.click("admin.skip");
+    h.settle();
+    assert!(h.app.admin_pending(), "沒勾套用全部 → 第二項還要再問");
+    h.click("admin.cancel");
+    h.settle();
+    h.wait_until(|h| !h.app.job_running());
+    assert!(fe2.calls.lock().unwrap().is_empty(), "取消就不提權");
+    assert!(h.app.status.contains("已取消"), "{}", h.app.status);
+    // 3. Esc＝取消
+    copy_two_into(&mut h);
+    assert!(h.app.admin_pending());
+    h.key(Key::Escape);
+    h.settle();
+    h.wait_until(|h| !h.app.job_running());
+    assert!(!h.app.admin_pending() && fe2.calls.lock().unwrap().is_empty());
+    set_mode(&prot, 0o755);
+}
+
+#[cfg(unix)]
+#[test]
+fn admin_prompt_rename_new_folder_trash_and_run_as_admin_menu() {
+    let (_t, prot) = protected();
+    if std::fs::write(prot.join("probe"), "").is_ok() {
+        return;
+    }
+    let mut h = H::new(&prot, &prot);
+    let fe = fake_elev(true, Some(prot.clone()));
+    h.app.elevator = fe.clone();
+    // 右鍵 exe：以系統管理員身分執行
+    h.rclick("p0.item.setup.exe");
+    h.click("menu.以系統管理員身分執行");
+    assert!(h.app.log_actions.iter().any(|a| a.starts_with("runas ") && a.ends_with("setup.exe")), "{:?}", h.app.log_actions);
+    testhook::clear();
+    h.frame(vec![]);
+    h.rclick("p0.item.舊設定.ini");
+    assert!(testhook::get("menu.開啟檔案…").is_some());
+    assert!(testhook::get("menu.以系統管理員身分執行").is_none(), "一般檔案不顯示");
+    h.key(Key::Escape);
+    // 重新命名被拒 → 詢問（單一動作沒有「對所有項目套用」）→ 繼續
+    h.click("p0.item.舊設定.ini");
+    h.key(Key::F2);
+    h.keym(Modifiers::CTRL | Modifiers::COMMAND, Key::A);
+    h.frame(vec![Event::Text("新設定.ini".into())]);
+    h.key(Key::Enter);
+    h.settle();
+    assert!(h.app.admin_pending(), "status={}", h.app.status);
+    testhook::clear();
+    h.frame(vec![]);
+    assert!(testhook::get("admin.all").is_none());
+    h.click("admin.continue");
+    h.settle();
+    h.wait_until(|h| prot.join("新設定.ini").exists() && h.app.busy.is_none());
+    h.settle();
+    assert!(prot.join("新設定.ini").exists(), "status={}", h.app.status);
+    assert!(h.app.status.contains("以系統管理員身分重新命名"), "{}", h.app.status);
+    // 新增資料夾被拒 → 略過
+    set_mode(&prot, 0o555);
+    h.keym(Modifiers::CTRL | Modifiers::COMMAND | Modifiers::SHIFT, Key::N);
+    h.settle();
+    assert!(h.app.admin_pending());
+    h.click("admin.skip");
+    assert!(h.app.status.contains("略過"), "{}", h.app.status);
+    assert!(!prot.join("新資料夾").exists());
+    // 新增資料夾 → 繼續
+    h.keym(Modifiers::CTRL | Modifiers::COMMAND | Modifiers::SHIFT, Key::N);
+    h.settle();
+    h.click("admin.continue");
+    h.wait_until(|h| prot.join("新資料夾").is_dir() && h.app.busy.is_none());
+    assert!(prot.join("新資料夾").is_dir(), "status={}", h.app.status);
+    // 送資源回收筒被拒 → 繼續（假的提權會打開權限後再送回收筒）
+    set_mode(&prot, 0o555);
+    let home_trash = tempfile::tempdir_in(std::env::var("HOME").unwrap()).unwrap();
+    std::env::set_var("XDG_DATA_HOME", home_trash.path());
+    h.app.panes[0].tab_mut().reload(&h.ctx.clone());
+    h.settle();
+    h.click("p0.item.setup.exe");
+    h.click("cmd.delete");
+    h.click("confirm.yes");
+    h.settle();
+    if h.app.admin_pending() {
+        h.click("admin.continue");
+        h.settle();
+        h.wait_until(|h| !h.app.job_running());
+        assert!(!prot.join("setup.exe").exists() || h.app.status.contains("失敗"), "status={}", h.app.status);
+        if !prot.join("setup.exe").exists() {
+            assert!(h.app.status.contains("其中 1 項以系統管理員身分"), "{}", h.app.status);
+        }
+    } else {
+        eprintln!("此環境送回收筒沒有回報存取被拒：{}", h.app.status);
+    }
+    std::env::remove_var("XDG_DATA_HOME");
+    set_mode(&prot, 0o755);
 }

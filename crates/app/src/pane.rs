@@ -95,6 +95,8 @@ pub enum Action {
     Activate,
     OpenFile(PathBuf),
     OpenWith(PathBuf),
+    /// 以系統管理員身分執行（exe/bat/cmd，UAC）
+    RunAsAdmin(PathBuf),
     OpenInNewTab(PathBuf),
     OpenInOtherPane(PathBuf),
     Copy,
@@ -1084,6 +1086,9 @@ pub fn item_menu(ui: &mut Ui, info: &ItemInfo, s: &Settings, actions: &mut Vec<A
     } else {
         item(ui, ph::ARROW_SQUARE_OUT, "開啟", None, Action::OpenFile(info.path.clone()));
         item(ui, ph::APP_WINDOW, "開啟檔案…", None, Action::OpenWith(info.path.clone()));
+        if !info.multi && crate::elevated::can_run_as_admin(&info.path) {
+            item(ui, ph::SHIELD, "以系統管理員身分執行", None, Action::RunAsAdmin(info.path.clone()));
+        }
     }
     ui.separator();
     item(ui, ph::SCISSORS, "剪下", Some(Cmd::Cut), Action::Cut);

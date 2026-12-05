@@ -21,6 +21,7 @@ mod recyclebin;
 mod winshell;
 mod prevhost;
 mod idxsvc;
+mod elevated;
 
 use eframe::egui;
 
@@ -41,11 +42,14 @@ fn main() -> eframe::Result<()> {
     if let Some(cmd) = &args.default_fm {
         std::process::exit(fmreg::cli(cmd));
     }
+    if let Some(job) = &args.elevated_op {
+        std::process::exit(fastfm_core::elevate::run_helper(job));
+    }
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 760.0])
             .with_min_inner_size([640.0, 400.0])
-            .with_title("FastFM 檔案管理器")
+            .with_title(app::window_title())
             .with_drag_and_drop(true),
         renderer: eframe::Renderer::Glow,
         vsync: true,

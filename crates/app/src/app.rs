@@ -26,6 +26,17 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
+use fastfm_core::elevate::{elev_error_msg, is_denied_msg, summarize, AdminPolicy, Denied, ElevJob, ElevOp};
+use crate::elevated::Elevator;
+
+/// 視窗標題（以系統管理員執行時標示）
+pub fn window_title() -> String {
+    if crate::idxsvc::is_elevated() {
+        "FastFM 檔案管理器（系統管理員）".into()
+    } else {
+        "FastFM 檔案管理器".into()
+    }
+}
 
 enum Confirm {
     Trash { paths: Vec<PathBuf> },
@@ -55,11 +66,64 @@ enum JobKind {
     Compress { srcs: Vec<PathBuf>, dest_zip: PathBuf },
     /// 從資源回收筒還原
     Restore { items: Vec<BinItem> },
+    /// 送資源回收筒（權限不足時可提權）
+    Trash { paths: Vec<PathBuf> },
 }
 
 enum JobMsg {
     Conflict { src: PathBuf, dst: PathBuf, src_info: Option<String>, reply: mpsc::Sender<(Conflict, bool)> },
     Done(OpDone, Option<UndoRec>),
+    /// 存取被拒：問要不要以系統管理員身分繼續
+    Denied { ops: Vec<ElevOp>, reply: mpsc::Sender<(Denied, bool)> },
+}
+
+/// 「需要系統管理員權限」對話框
+struct AdminAsk {
+    ops: Vec<ElevOp>,
+    /// 背景工作在等回覆；None＝單一動作（重新命名、新增資料夾）
+    reply: Option<mpsc::Sender<(Denied, bool)>>,
+    all: bool,
+}
+
+/// 背景工作中：把存取被拒的操作交給 UI 詢問並等回覆
+fn ask_denied(tx: &mpsc::Sender<JobMsg>, ctx: &egui::Context, ops: &[ElevOp]) -> (Denied, bool) {
+    let (rtx, rrx) = mpsc::channel();
+    if tx.send(JobMsg::Denied { ops: ops.to_vec(), reply: rtx }).is_err() {
+        return (Denied::Cancel, false);
+    }
+    ctx.request_repaint();
+    rrx.recv().unwrap_or((Denied::Cancel, false))
+}
+
+/// 以系統管理員身分執行收集到的操作：回傳（成功數, 錯誤, UAC 失敗訊息）
+fn run_elevated(elev: &dyn Elevator, ops: &[ElevOp]) -> (usize, Vec<String>, Option<String>) {
+    if ops.is_empty() {
+        return (0, vec![], None);
+    }
+    match elev.run(&ElevJob::new(ops.to_vec())) {
+        Ok(res) => {
+            let s = summarize(ops, &res);
+            (s.ok.len(), s.errors, None)
+        }
+        Err(e) => (0, vec![], Some(elev_error_msg(&e, ops.len()))),
+    }
+}
+
+fn elevated_note(ok: usize, errs: &[String], uac: &Option<String>, denied_skipped: usize) -> String {
+    let mut m = String::new();
+    if ok > 0 {
+        m.push_str(&format!("；以系統管理員身分完成 {} 項", ok));
+    }
+    if !errs.is_empty() {
+        m.push_str(&format!("；{} 項仍失敗：{}", errs.len(), errs[0]));
+    }
+    if let Some(u) = uac {
+        m.push_str(&format!("；{}", u));
+    }
+    if denied_skipped > 0 {
+        m.push_str(&format!("；{} 項因權限不足略過", denied_skipped));
+    }
+    m
 }
 
 struct Job {
@@ -86,6 +150,7 @@ fn job_label(k: &JobKind) -> String {
         JobKind::Extract { zip, .. } => format!("解壓縮 {}", zip.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
         JobKind::Compress { dest_zip, .. } => format!("壓縮成 {}", dest_zip.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
         JobKind::Restore { items } => format!("還原 {} 個項目", items.len()),
+        JobKind::Trash { paths } => format!("刪除 {} 個項目（資源回收筒）", paths.len()),
     }
 }
 
@@ -178,6 +243,9 @@ pub struct App {
     pub undo: Option<UndoRec>,
     /// 測試用：新工作一開始就暫停
     pub job_start_paused: bool,
+    /// 提權執行器（測試時換成假的）
+    pub elevator: Arc<dyn Elevator>,
+    admin_ask: Option<AdminAsk>,
 }
 
 fn home() -> PathBuf {
@@ -298,6 +366,8 @@ impl App {
             conflict: None,
             undo: None,
             job_start_paused: false,
+            elevator: crate::elevated::default_elevator(),
+            admin_ask: None,
             s,
         }
     }
@@ -399,13 +469,17 @@ impl App {
         let label = job_label(&k);
         let ctl2 = ctl.clone();
         let ctx2 = ctx.clone();
+        let elev = self.elevator.clone();
         std::thread::spawn(move || {
             let (done, undo) = match k {
                 JobKind::Transfer { srcs, dest, mov } => {
                     let mut apply_all: Option<Conflict> = None;
                     let tx2 = tx.clone();
                     let ctx3 = ctx2.clone();
-                    let rep = fastfm_core::ops::transfer(&srcs, &dest, mov, &ctl2, &mut |src, dst| {
+                    let tx4 = tx.clone();
+                    let ctx4 = ctx2.clone();
+                    let mut pol = AdminPolicy::default();
+                    let rep = fastfm_core::ops::transfer_ex(&srcs, &dest, mov, &ctl2, &mut |src, dst| {
                         if let Some(c) = apply_all {
                             return c;
                         }
@@ -423,7 +497,8 @@ impl App {
                             }
                             Err(_) => Conflict::Skip,
                         }
-                    });
+                    }, &mut |ops| pol.decide(|| ask_denied(&tx4, &ctx4, ops)));
+                    let (eok, eerr, uac) = if rep.cancelled { (0, vec![], None) } else { run_elevated(&*elev, &rep.elevate) };
                     let mut refresh = vec![dest.clone()];
                     if mov {
                         for s in &srcs {
@@ -435,8 +510,16 @@ impl App {
                         }
                     }
                     let verb = if mov { "移動" } else { "複製" };
+                    let note = elevated_note(eok, &eerr, &uac, rep.denied_skipped);
                     let msg = if rep.cancelled {
-                        format!("已取消{}（完成 {} 項）", verb, rep.done.len())
+                        let pend = if rep.elevate.is_empty() { String::new() } else { format!("，需要系統管理員權限的 {} 項未處理", rep.elevate.len()) };
+                        format!("已取消{}（完成 {} 項{}）", verb, rep.done.len(), pend)
+                    } else if rep.done.is_empty() && !rep.elevate.is_empty() && rep.errors.is_empty() {
+                        match &uac {
+                            Some(u) => u.clone(),
+                            None if eerr.is_empty() => format!("已以系統管理員身分{} {} 個項目到 {}", verb, eok, dest.display()),
+                            None => format!("以系統管理員身分{}：完成 {} 項，{} 項失敗：{}", verb, eok, eerr.len(), eerr[0]),
+                        }
                     } else if !rep.errors.is_empty() {
                         format!("完成 {} 項，{} 個失敗：{}", rep.done.len(), rep.errors.len(), rep.errors[0])
                     } else {
@@ -447,6 +530,11 @@ impl App {
                             dest.display(),
                             if rep.skipped > 0 { format!("（略過 {} 項）", rep.skipped) } else { String::new() }
                         )
+                    };
+                    let msg = if rep.cancelled || (rep.done.is_empty() && !rep.elevate.is_empty() && rep.errors.is_empty()) {
+                        if rep.denied_skipped > 0 && !rep.cancelled { format!("{}{}", msg, elevated_note(0, &[], &None, rep.denied_skipped)) } else { msg }
+                    } else {
+                        format!("{}{}", msg, note)
                     };
                     let select = rep.done.first().and_then(|d| d.1.file_name()).map(|n| n.to_string_lossy().into_owned());
                     let undo = if mov && !rep.done.is_empty() { Some(UndoRec::Moved(rep.done.clone())) } else { None };
@@ -476,6 +564,61 @@ impl App {
                     };
                     let select = dest_zip.file_name().map(|n| n.to_string_lossy().into_owned());
                     (OpDone { msg, refresh: vec![parent], trashed: vec![], select }, None)
+                }
+                JobKind::Trash { paths } => {
+                    let n = paths.len();
+                    let mut refresh: Vec<PathBuf> = paths.iter().filter_map(|p| p.parent().map(|x| x.to_path_buf())).collect();
+                    refresh.sort();
+                    refresh.dedup();
+                    refresh.push(PathBuf::from(platform::BIN_PATH));
+                    let msg = match fsops::trash_many(&paths) {
+                        Ok(()) => format!("已將 {} 個項目移到資源回收筒", n),
+                        Err(e) if !is_denied_msg(&e) => format!("送資源回收筒失敗（未刪除任何檔案）：{}", e),
+                        Err(_) => {
+                            // 有項目權限不足：逐一處理，被拒的問使用者
+                            let mut pol = AdminPolicy::default();
+                            let (mut done, mut skipped, mut cancelled) = (0usize, 0usize, false);
+                            let mut ops = vec![];
+                            let mut errs: Vec<String> = vec![];
+                            for p in &paths {
+                                if p.symlink_metadata().is_err() {
+                                    done += 1; // 整批時已經送出
+                                    continue;
+                                }
+                                match fsops::trash_many(&[p.clone()]) {
+                                    Ok(()) => done += 1,
+                                    Err(e) if is_denied_msg(&e) => {
+                                        let op = vec![ElevOp::Trash { path: p.clone() }];
+                                        match pol.decide(|| ask_denied(&tx, &ctx2, &op)) {
+                                            Denied::Elevate => ops.extend(op),
+                                            Denied::Skip => skipped += 1,
+                                            Denied::Cancel => {
+                                                cancelled = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Err(e) => errs.push(format!("{}：{}", p.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default(), e)),
+                                }
+                            }
+                            if cancelled {
+                                format!("已取消刪除（{} 個項目已移到資源回收筒）", done)
+                            } else {
+                                let (eok, eerr, uac) = run_elevated(&*elev, &ops);
+                                let mut m = format!("已將 {} 個項目移到資源回收筒", done + eok);
+                                if !errs.is_empty() {
+                                    m.push_str(&format!("；{} 個失敗：{}", errs.len(), errs[0]));
+                                }
+                                if eok > 0 {
+                                    m.push_str(&format!("（其中 {} 項以系統管理員身分）", eok));
+                                }
+                                m.push_str(&elevated_note(0, &eerr, &uac, skipped));
+                                m
+                            }
+                        }
+                    };
+                    let trashed: Vec<PathBuf> = paths.iter().filter(|p| p.symlink_metadata().is_err()).cloned().collect();
+                    (OpDone { msg, refresh, trashed, select: None }, None)
                 }
                 JobKind::Restore { items } => {
                     let bin = crate::recyclebin::bin();
@@ -553,12 +696,14 @@ impl App {
         while let Ok(m) = job.rx.try_recv() {
             match m {
                 JobMsg::Conflict { src, dst, src_info, reply } => self.conflict = Some(ConflictAsk { src, dst, src_info, reply, all: false }),
+                JobMsg::Denied { ops, reply } => self.admin_ask = Some(AdminAsk { ops, reply: Some(reply), all: false }),
                 JobMsg::Done(d, u) => finished = Some((d, u)),
             }
         }
         if let Some((done, undo)) = finished {
             self.job = None;
             self.conflict = None;
+            self.admin_ask = None;
             if undo.is_some() {
                 self.undo = undo;
             }
@@ -566,7 +711,7 @@ impl App {
             if !self.jobs.is_empty() {
                 self.poll_jobs(ctx);
             }
-        } else if self.conflict.is_none() {
+        } else if self.conflict.is_none() && self.admin_ask.is_none() {
             // 只有工作進行中才定時重繪（更新進度）
             ctx.request_repaint_after(Duration::from_millis(200));
         }
@@ -649,18 +794,8 @@ impl App {
     }
 
     fn do_trash(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
-        let n = paths.len();
-        self.log_actions.push(format!("trash {}", n));
-        self.start_op(format!("移到資源回收筒 {} 個項目…", n), ctx, move || {
-            let mut refresh: Vec<PathBuf> = paths.iter().filter_map(|p| p.parent().map(|x| x.to_path_buf())).collect();
-            refresh.sort();
-            refresh.dedup();
-            refresh.push(PathBuf::from(platform::BIN_PATH));
-            match fsops::trash_many(&paths) {
-                Ok(()) => OpDone { msg: format!("已將 {} 個項目移到資源回收筒", n), refresh, trashed: paths, select: None },
-                Err(e) => OpDone { msg: format!("送資源回收筒失敗（未刪除任何檔案）：{}", e), refresh, trashed: vec![], select: None },
-            }
-        });
+        self.log_actions.push(format!("trash {}", paths.len()));
+        self.enqueue(JobKind::Trash { paths }, ctx);
     }
 
     /// 永久刪除（只從資源回收筒）：items＝None 表示清空整個回收筒
@@ -805,6 +940,15 @@ impl App {
                     self.log_actions.push(format!("open {}", p.display()));
                 }
             }
+            Action::RunAsAdmin(p) => {
+                self.log_actions.push(format!("runas {}", p.display()));
+                if !cfg!(test) {
+                    match crate::elevated::run_as_admin(&p) {
+                        Ok(()) => self.status = format!("已以系統管理員身分執行「{}」", p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
+                        Err(e) => self.status = e,
+                    }
+                }
+            }
             Action::OpenWith(p) => {
                 if let Err(e) = platform::open_with(&p) {
                     self.status = format!("無法顯示「開啟檔案」對話框：{}", e);
@@ -868,6 +1012,10 @@ impl App {
                     self.status = format!("已重新命名為「{}」", new);
                     self.log_actions.push(format!("rename {}", new));
                 }
+                Err(e) if is_denied_msg(&e) => {
+                    let to = p.parent().map(|d| d.join(&new)).unwrap_or_else(|| PathBuf::from(&new));
+                    self.ask_admin_direct(vec![ElevOp::Rename { from: p, to }]);
+                }
                 Err(e) => self.status = format!("重新命名失敗：{}", e),
             },
             Action::BatchRename => {
@@ -886,6 +1034,10 @@ impl App {
                             t.pending_rename = true;
                             t.reload(ctx);
                             self.log_actions.push("newfolder".into());
+                        }
+                        Err(e) if is_denied_msg(&e) => {
+                            let path = fsops::unique_target(&d, "新資料夾");
+                            self.ask_admin_direct(vec![ElevOp::NewFolder { path }]);
                         }
                         Err(e) => self.status = e,
                     }
@@ -1090,7 +1242,7 @@ impl App {
         let chord_edge = chord && !self.ctrl_v_was_down;
         self.ctrl_v_was_down = chord;
         let mouse = self.mouse_nav.take();
-        if self.confirm.is_some() || self.capture.is_some() || self.conflict.is_some() {
+        if self.confirm.is_some() || self.capture.is_some() || self.conflict.is_some() || self.admin_ask.is_some() {
             return;
         }
         let typing = ctx.wants_keyboard_input();
@@ -1584,7 +1736,7 @@ impl App {
             let target = t.cursor_entry().filter(|_| !platform::is_virtual(&t.path) || t.mode == Mode::Search).map(|e| (e.path.to_path_buf(), e.is_dir));
             self.preview.use_handlers = self.s.preview_handlers;
             // 原生預覽視窗會蓋住 egui 的彈出選單與對話框：有東西蓋在上面時先藏起來
-            self.preview.host.occluded = self.show_settings || self.confirm.is_some() || self.conflict.is_some() || ctx.memory(|m| m.any_popup_open()) || egui::DragAndDrop::has_any_payload(ctx);
+            self.preview.host.occluded = self.show_settings || self.confirm.is_some() || self.conflict.is_some() || self.admin_ask.is_some() || ctx.memory(|m| m.any_popup_open()) || egui::DragAndDrop::has_any_payload(ctx);
             self.preview.set_target(target, ctx);
         } else {
             // 預覽窗關閉時釋放預覽資源（圖片、動畫影格、播放器）
@@ -2380,6 +2532,7 @@ impl App {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         self.conflict_dialog(ctx);
+        self.admin_dialog(ctx);
         if let Some(c) = &self.confirm {
             let (title, body) = match c {
                 Confirm::Trash { paths } => {
@@ -2561,6 +2714,90 @@ impl App {
             let c = self.conflict.take().unwrap();
             self.log_actions.push(format!("conflict {:?} all={}", k, c.all));
             let _ = c.reply.send((k, c.all));
+        }
+    }
+}
+
+impl App {
+    pub fn admin_pending(&self) -> bool {
+        self.admin_ask.is_some()
+    }
+
+    /// 單一動作（重新命名、新增資料夾）遇到存取被拒
+    fn ask_admin_direct(&mut self, ops: Vec<ElevOp>) {
+        self.log_actions.push(format!("admin-ask {}", ops[0].verb()));
+        self.admin_ask = Some(AdminAsk { ops, reply: None, all: false });
+    }
+
+    fn admin_dialog(&mut self, ctx: &egui::Context) {
+        let Some(a) = &mut self.admin_ask else { return };
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("dim3")));
+        painter.rect_filled(ctx.screen_rect(), 0.0, Color32::from_black_alpha(60));
+        let mut choice = None;
+        let in_job = a.reply.is_some();
+        egui::Window::new(format!("{}  需要系統管理員權限", ph::SHIELD_WARNING)).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).order(egui::Order::Foreground).show(ctx, |ui| {
+            ui.set_max_width(480.0);
+            let main = a.ops.iter().find(|o| !matches!(o, ElevOp::Trash { .. })).unwrap_or(&a.ops[0]);
+            ui.label(egui::RichText::new(format!("需要系統管理員權限才能{}", main.describe())).strong());
+            if a.ops.len() > 1 {
+                ui.weak(format!("（取代既有項目：舊的先送到資源回收筒，共 {} 個步驟）", a.ops.len()));
+            }
+            ui.add_space(4.0);
+            ui.weak("按「繼續」會跳出 Windows 的「使用者帳戶控制」視窗詢問；FastFM 不會自動取得系統管理員權限。");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let shield = egui::RichText::new(format!("{}  繼續", ph::SHIELD)).color(Color32::from_rgb(40, 110, 210));
+                let r = ui.add(egui::Button::new(shield).min_size(Vec2::new(100.0, 30.0)));
+                rec(|| "admin.continue".into(), r.rect);
+                if r.clicked() {
+                    choice = Some(Denied::Elevate);
+                }
+                for (k, label, name) in [(Denied::Skip, "略過", "skip"), (Denied::Cancel, "取消", "cancel")] {
+                    let r = ui.add(egui::Button::new(label).min_size(Vec2::new(80.0, 30.0)));
+                    rec(|| format!("admin.{}", name), r.rect);
+                    if r.clicked() {
+                        choice = Some(k);
+                    }
+                }
+            });
+            if in_job {
+                let r = ui.checkbox(&mut a.all, "對所有項目套用");
+                rec(|| "admin.all".into(), r.rect);
+            }
+        });
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            choice = Some(Denied::Cancel);
+        }
+        let Some(k) = choice else { return };
+        let a = self.admin_ask.take().unwrap();
+        self.log_actions.push(format!("admin {:?} all={}", k, a.all));
+        if let Some(r) = a.reply {
+            let _ = r.send((k, a.all));
+            return;
+        }
+        match k {
+            Denied::Elevate => {
+                let elev = self.elevator.clone();
+                let ops = a.ops;
+                let verb = ops[0].verb();
+                let refresh: Vec<PathBuf> = ops.iter().flat_map(|o| o.dirs()).collect();
+                let select = match &ops[0] {
+                    ElevOp::Rename { to, .. } => to.file_name().map(|n| n.to_string_lossy().into_owned()),
+                    ElevOp::NewFolder { path } => path.file_name().map(|n| n.to_string_lossy().into_owned()),
+                    _ => None,
+                };
+                self.start_op(format!("以系統管理員身分{}…", verb), ctx, move || {
+                    let (ok, errs, uac) = run_elevated(&*elev, &ops);
+                    let msg = match uac {
+                        Some(u) => u,
+                        None if ok > 0 && errs.is_empty() => format!("已以系統管理員身分{}", verb),
+                        None => format!("以系統管理員身分{}失敗：{}", verb, errs.first().cloned().unwrap_or_default()),
+                    };
+                    OpDone { msg, refresh, trashed: vec![], select: if ok > 0 { select } else { None } }
+                });
+            }
+            Denied::Skip => self.status = format!("已略過：{}需要系統管理員權限", a.ops[0].verb()),
+            Denied::Cancel => self.status = format!("已取消{}", a.ops[0].verb()),
         }
     }
 }
