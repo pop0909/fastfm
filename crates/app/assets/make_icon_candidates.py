@@ -6,6 +6,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageChops
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SS = 4  # 超取樣
+BLACK = (0, 0, 0)  # 使用者要純黑底：不要漸層、不要亮邊
 
 def lerp(a, b, t): return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(len(a)))
 
@@ -101,7 +102,7 @@ def soft_shadow(mask, S, alpha=110, dy=0.02, blur=0.025):
 def cand1(n):
     S = n * SS
     small = n <= 32
-    img, clip = base(S, (40, 44, 54), (18, 20, 26), rim=(255, 255, 255))
+    img, clip = base(S, BLACK, BLACK)
     m = glyph_mask("KaushanScript-Regular.ttf", "F", S, (0.90 if n <= 16 else 0.82) if small else 0.70, bold=46 if n <= 16 else (26 if small else 0), shift=(0.01, 0.0))
     glow = Image.new("RGBA", (S, S), (0, 0, 0, 0))
     glow.paste(Image.new("RGBA", (S, S), (40, 230, 200, 255)), (0, 0), m.filter(ImageFilter.GaussianBlur(S * 0.05)).point(lambda v: v * 0.45))
@@ -117,7 +118,7 @@ F2_MID = [(0.36, 0.53), (0.46, 0.49), (0.56, 0.47), (0.66, 0.48)]    # 中橫：
 def cand2(n):
     S = n * SS
     small = n <= 32
-    img, clip = base(S, (30, 34, 52), (12, 14, 24), rim=(255, 255, 255))
+    img, clip = base(S, BLACK, BLACK)
     m = Image.new("L", (S, S), 0)
     k = 1.6 if n <= 16 else (1.3 if small else 1.12)  # 小尺寸加粗
     dry = 0 if small else 0.55
@@ -137,7 +138,7 @@ def cand2(n):
 def cand3(n):
     S = n * SS
     small = n <= 32
-    img, clip = base(S, (46, 34, 64), (20, 14, 30), rim=(255, 255, 255))
+    img, clip = base(S, BLACK, BLACK)
     if not small:
         sw = Image.new("L", (S, S), 0)
         brush(sw, bez([(0.18, 0.84), (0.38, 0.80), (0.60, 0.75), (0.84, 0.69)]), 0.026, 0.010, 0.044, S, dry=0.45, seed=5, ang=-12)
