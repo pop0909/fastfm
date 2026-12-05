@@ -409,6 +409,49 @@ impl App {
     }
 }
 
+/// 窗格版面：單欄或左右雙欄（可拖曳分隔線）。
+/// 重點：兩個子 Ui 必須用不同的 id_salt，否則兩邊的 widget 自動 id 會相同，
+/// egui 以 id 對應矩形，左窗格的點擊會被右窗格同 id 的矩形取代而失效。
+#[allow(clippy::too_many_arguments)]
+pub fn layout_panes(
+    ui: &mut egui::Ui,
+    panes: &mut [Pane; 2],
+    split: &mut f32,
+    active: usize,
+    dual: bool,
+    focus_search: &mut Option<usize>,
+    focus_addr: &mut Option<usize>,
+    index: &Option<Arc<FileIndex>>,
+    sh: bool,
+    actions: &mut Vec<(usize, Action)>,
+) {
+    if !dual {
+        pane_ui(ui, &mut panes[0], 0, true, false, focus_search, focus_addr, index, sh, actions);
+        return;
+    }
+    let rect = ui.max_rect();
+    let gap = 8.0;
+    let x = rect.left() + (rect.width() * *split).round();
+    let lrect = egui::Rect::from_min_max(rect.min, egui::pos2(x - gap / 2.0, rect.bottom()));
+    let rrect = egui::Rect::from_min_max(egui::pos2(x + gap / 2.0, rect.top()), rect.max);
+    let srect = egui::Rect::from_min_max(egui::pos2(x - gap / 2.0, rect.top()), egui::pos2(x + gap / 2.0, rect.bottom()));
+    let sresp = ui.interact(srect, egui::Id::new("splitter"), egui::Sense::drag());
+    if sresp.dragged() {
+        if let Some(pos) = sresp.interact_pointer_pos() {
+            *split = ((pos.x - rect.left()) / rect.width()).clamp(0.2, 0.8);
+        }
+    }
+    if sresp.hovered() || sresp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    ui.painter().vline(x, rect.y_range(), ui.visuals().widgets.noninteractive.bg_stroke);
+    for (pi, r) in [(0usize, lrect), (1usize, rrect)] {
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("pane", pi)).max_rect(r).layout(egui::Layout::top_down(egui::Align::LEFT)));
+        child.set_clip_rect(r.intersect(ui.clip_rect()));
+        pane_ui(&mut child, &mut panes[pi], pi, active == pi, dual, focus_search, focus_addr, index, sh, actions);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pane_ui(
     ui: &mut egui::Ui,
@@ -818,33 +861,10 @@ impl eframe::App for App {
             self.active = 0;
         }
         let split = &mut self.split;
+        let panes = &mut self.panes;
+        let (fs, fa) = (&mut self.focus_search, &mut self.focus_addr);
         egui::CentralPanel::default().show(ctx, |ui| {
-            if !dual {
-                pane_ui(ui, &mut self.panes[0], 0, true, false, &mut self.focus_search, &mut self.focus_addr, &index, sh, &mut actions);
-                return;
-            }
-            // 固定比例分割（可拖曳中間分隔線），避免內容撐大窗格
-            let rect = ui.max_rect();
-            let gap = 8.0;
-            let x = rect.left() + (rect.width() * *split).round();
-            let lrect = egui::Rect::from_min_max(rect.min, egui::pos2(x - gap / 2.0, rect.bottom()));
-            let rrect = egui::Rect::from_min_max(egui::pos2(x + gap / 2.0, rect.top()), rect.max);
-            let srect = egui::Rect::from_min_max(egui::pos2(x - gap / 2.0, rect.top()), egui::pos2(x + gap / 2.0, rect.bottom()));
-            let sresp = ui.interact(srect, egui::Id::new("splitter"), egui::Sense::drag());
-            if sresp.dragged() {
-                if let Some(pos) = sresp.interact_pointer_pos() {
-                    *split = ((pos.x - rect.left()) / rect.width()).clamp(0.2, 0.8);
-                }
-            }
-            if sresp.hovered() || sresp.dragged() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-            }
-            ui.painter().vline(x, rect.y_range(), ui.visuals().widgets.noninteractive.bg_stroke);
-            for (pi, r) in [(0usize, lrect), (1usize, rrect)] {
-                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::top_down(egui::Align::LEFT)));
-                child.set_clip_rect(r.intersect(ui.clip_rect()));
-                pane_ui(&mut child, &mut self.panes[pi], pi, active == pi, dual, &mut self.focus_search, &mut self.focus_addr, &index, sh, &mut actions);
-            }
+            layout_panes(ui, panes, split, active, dual, fs, fa, &index, sh, &mut actions);
         });
 
         for (pi, a) in actions {
@@ -1025,6 +1045,138 @@ impl App {
                 Some(false) => self.single_rename = None,
                 None => {}
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod mouse_tests {
+    //! 手動餵 RawInput（PointerMoved / PointerButton）驗證滑鼠點擊確實能點到按鈕、清單與分頁。
+    use super::*;
+    use egui::{Event, PointerButton, Pos2, RawInput, Rect};
+
+    struct H {
+        ctx: egui::Context,
+        panes: [Pane; 2],
+        split: f32,
+        t: f64,
+        fs: Option<usize>,
+        fa: Option<usize>,
+        actions: Vec<(usize, Action)>,
+    }
+
+    impl H {
+        fn new(dir: &std::path::Path) -> H {
+            let ctx = egui::Context::default();
+            crate::fonts::install(&ctx);
+            let mk = |c: &egui::Context| Pane { tabs: vec![Tab::new(dir.to_path_buf(), c, false)], active: 0 };
+            let mut h = H { panes: [mk(&ctx), mk(&ctx)], ctx, split: 0.5, t: 0.0, fs: None, fa: None, actions: vec![] };
+            for _ in 0..200 {
+                h.frame(vec![]);
+                if h.panes.iter().all(|p| !p.tabs[0].loading) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            h.frame(vec![]);
+            h
+        }
+        fn frame(&mut self, events: Vec<Event>) {
+            self.t += 0.05;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 600.0))),
+                time: Some(self.t),
+                events,
+                ..Default::default()
+            };
+            let (panes, split, fs, fa, actions) = (&mut self.panes, &mut self.split, &mut self.fs, &mut self.fa, &mut self.actions);
+            let _ = self.ctx.run(raw, |ctx| {
+                for p in panes.iter_mut() {
+                    for t in &mut p.tabs {
+                        t.poll();
+                    }
+                }
+                egui::CentralPanel::default().show(ctx, |ui| layout_panes(ui, panes, split, 0, true, fs, fa, &None, false, actions));
+            });
+            // 和 App::update 一樣處理動作（至少 Activate）
+            self.actions.clear();
+        }
+        fn click(&mut self, x: f32, y: f32) {
+            let pos = Pos2::new(x, y);
+            let m = egui::Modifiers::NONE;
+            self.frame(vec![Event::PointerMoved(pos)]);
+            self.frame(vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: m }]);
+            self.frame(vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: m }]);
+            self.frame(vec![]);
+        }
+    }
+
+    fn data() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        for n in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            std::fs::write(d.path().join(n), "x").unwrap();
+        }
+        d
+    }
+
+    #[test]
+    fn click_selects_rows_in_both_panes() {
+        let d = data();
+        let mut h = H::new(d.path());
+        assert_eq!(h.panes[0].tabs[0].view.len(), 4);
+        for pi in 0..2 {
+            let cx = if pi == 0 { 150.0 } else { 650.0 };
+            let mut hit = false;
+            for y in (60..400).step_by(4) {
+                h.click(cx, y as f32);
+                if h.panes[pi].tabs[0].cursor.is_some() {
+                    hit = true;
+                    break;
+                }
+            }
+            assert!(hit, "窗格 {} 的清單點擊完全沒有選到任何項目", pi);
+            assert_eq!(h.panes[pi].tabs[0].selected.len(), 1);
+        }
+    }
+
+    #[test]
+    fn click_plus_button_adds_tab_in_both_panes() {
+        let d = data();
+        let mut h = H::new(d.path());
+        for pi in 0..2 {
+            let (x0, x1) = if pi == 0 { (0, 480) } else { (500, 1000) };
+            let mut hit = false;
+            'o: for y in (2..40).step_by(3) {
+                for x in (x0..x1).step_by(5) {
+                    h.click(x as f32, y as f32);
+                    if h.panes[pi].tabs.len() == 2 {
+                        hit = true;
+                        break 'o;
+                    }
+                }
+            }
+            assert!(hit, "窗格 {} 的「＋」分頁按鈕點不到", pi);
+        }
+    }
+
+    #[test]
+    fn click_sort_header_toggles_in_both_panes() {
+        let d = data();
+        let mut h = H::new(d.path());
+        for pi in 0..2 {
+            let (x0, x1) = if pi == 0 { (0, 480) } else { (500, 1000) };
+            let before = h.panes[pi].tabs[0].desc;
+            let mut hit = false;
+            'o: for y in (40..110).step_by(3) {
+                for x in (x0..x1).step_by(20) {
+                    h.click(x as f32, y as f32);
+                    if h.panes[pi].tabs[0].desc != before {
+                        hit = true;
+                        break 'o;
+                    }
+                }
+            }
+            assert!(hit, "窗格 {} 的排序標題點不到", pi);
         }
     }
 }

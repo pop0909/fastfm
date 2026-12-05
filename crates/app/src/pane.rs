@@ -526,6 +526,10 @@ impl Tab {
         if let Some(e) = &self.error {
             ui.colored_label(Color32::LIGHT_RED, format!("無法開啟此資料夾：{}", e));
         }
+        // 背景互動區必須「先」登記：egui 以登記順序決定誰在上層，晚登記的在最上面。
+        // 若放在清單之後，這個覆蓋整個清單的 Sense::click 會搶走所有列的點擊（滑鼠完全點不到項目）。
+        let bg_rect = ui.available_rect_before_wrap();
+        let rest = ui.interact(bg_rect, ui.id().with(("bg", pane_id)), Sense::click());
         let n = self.view.len();
         let tz = local_offset_secs();
         // show_rows 的列高會加上 item_spacing，設 0 讓列高正好是 ROW_H（捲動定位才準）
@@ -626,8 +630,7 @@ impl Tab {
                 self.set_cursor(pos, m.command, m.shift);
             }
         }
-        // 空白處點擊或右鍵
-        let rest = ui.interact(out.inner_rect, ui.id().with(("bg", pane_id)), Sense::click());
+        // 空白處點擊或右鍵（背景互動區已在清單之前登記，見上方 bg_rect）
         if rest.clicked() {
             actions.push(Action::Activate);
         }

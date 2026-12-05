@@ -725,6 +725,7 @@ dependencies = [
  "memmap2",
  "rayon",
  "syntect",
+ "tempfile",
  "windows 0.58.0",
 ]
 
