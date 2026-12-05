@@ -54,6 +54,10 @@ pub struct TransferReport {
     pub skipped: usize,
     pub errors: Vec<String>,
     pub cancelled: bool,
+    /// 存取被拒、使用者選「繼續」的操作（之後一次以系統管理員身分執行）
+    pub elevate: Vec<crate::elevate::ElevOp>,
+    /// 存取被拒、使用者選「略過」的項目數
+    pub denied_skipped: usize,
 }
 
 /// 遞迴計算檔案數與位元組。
@@ -133,7 +137,39 @@ pub fn transfer(
     ctl: &OpCtl,
     ask: &mut dyn FnMut(&Path, &Path) -> Conflict,
 ) -> TransferReport {
+    transfer_ex(srcs, dest, mov, ctl, ask, &mut |_| Denied::Skip)
+}
+
+use crate::elevate::{is_denied_io, is_denied_msg, Denied, ElevOp};
+
+/// 同 transfer；遇到「存取被拒」時呼叫 denied（傳入要以系統管理員執行的操作）：
+/// Elevate＝收進 rep.elevate、Skip＝略過、Cancel＝停止整個工作。
+pub fn transfer_ex(
+    srcs: &[PathBuf],
+    dest: &Path,
+    mov: bool,
+    ctl: &OpCtl,
+    ask: &mut dyn FnMut(&Path, &Path) -> Conflict,
+    denied: &mut dyn FnMut(&[ElevOp]) -> Denied,
+) -> TransferReport {
     let mut rep = TransferReport::default();
+    // 回傳 true＝取消整個工作
+    let mut on_denied = |rep: &mut TransferReport, ops: Vec<ElevOp>| -> bool {
+        match denied(&ops) {
+            Denied::Elevate => {
+                rep.elevate.extend(ops);
+                false
+            }
+            Denied::Skip => {
+                rep.denied_skipped += 1;
+                false
+            }
+            Denied::Cancel => {
+                rep.cancelled = true;
+                true
+            }
+        }
+    };
     // 預先計算總量（移動到同磁碟時 rename 很快，但仍以位元組計進度）
     for s in srcs {
         let (f, b) = measure(s);
@@ -174,6 +210,13 @@ pub fn transfer(
                 Conflict::KeepBoth => dst = crate::fsops::unique_target(dest, &name),
                 Conflict::Replace => {
                     if let Err(e) = crate::fsops::trash_many(&[dst.clone()]) {
+                        if is_denied_msg(&e) {
+                            let op2 = if mov { ElevOp::Move { src: src.clone(), dst: dst.clone(), merge: false } } else { ElevOp::Copy { src: src.clone(), dst: dst.clone(), merge: false } };
+                            if on_denied(&mut rep, vec![ElevOp::Trash { path: dst.clone() }, op2]) {
+                                break;
+                            }
+                            continue;
+                        }
                         rep.errors.push(format!("無法把既有的 {} 送回收筒：{}", name, e));
                         continue;
                     }
@@ -192,6 +235,13 @@ pub fn transfer(
             Ok(true) => {
                 if mov {
                     if let Err(e) = crate::fsops::trash_many(&[src.clone()]) {
+                        if is_denied_msg(&e) {
+                            rep.done.push((src.clone(), dst));
+                            if on_denied(&mut rep, vec![ElevOp::Trash { path: src.clone() }]) {
+                                break;
+                            }
+                            continue;
+                        }
                         rep.errors.push(format!("已複製，但來源送回收筒失敗：{}", e));
                     }
                 }
@@ -200,6 +250,14 @@ pub fn transfer(
             Ok(false) => {
                 rep.cancelled = true;
                 break;
+            }
+            Err(e) if is_denied_io(&e) => {
+                // 本程式剛建立的半成品：交給輔助程式合併完成
+                let merge = dst.symlink_metadata().is_ok();
+                let op = if mov { ElevOp::Move { src: src.clone(), dst: dst.clone(), merge } } else { ElevOp::Copy { src: src.clone(), dst: dst.clone(), merge } };
+                if on_denied(&mut rep, vec![op]) {
+                    break;
+                }
             }
             Err(e) => rep.errors.push(format!("{} 失敗：{}：{}", if mov { "移動" } else { "複製" }, name, e)),
         }
@@ -222,6 +280,70 @@ pub fn speed_eta(done: u64, total: u64, elapsed: Duration) -> (f64, Option<f64>)
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[cfg(unix)]
+    #[test]
+    fn transfer_access_denied_elevate_skip_cancel() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("a");
+        let prot = d.path().join("Program Files");
+        std::fs::create_dir_all(a.join("資料夾/內")).unwrap();
+        std::fs::write(a.join("資料夾/內/f.txt"), "f").unwrap();
+        std::fs::write(a.join("x.txt"), "x").unwrap();
+        std::fs::write(a.join("y.txt"), "y").unwrap();
+        std::fs::create_dir(&prot).unwrap();
+        std::fs::set_permissions(&prot, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(prot.join("probe"), "").is_ok() {
+            eprintln!("以 root 執行，無法模擬存取被拒");
+            return;
+        }
+        let srcs: Vec<PathBuf> = ["x.txt", "資料夾", "y.txt"].iter().map(|n| a.join(n)).collect();
+        // 1. 第一項略過、第二項繼續（套用到全部）
+        let mut asked = 0;
+        let mut pol = crate::elevate::AdminPolicy::default();
+        let rep = transfer_ex(&srcs, &prot, false, &OpCtl::default(), &mut |_, _| Conflict::Skip, &mut |ops| {
+            asked += 1;
+            assert_eq!(ops.len(), 1);
+            pol.decide(|| if asked == 1 { (Denied::Skip, false) } else { (Denied::Elevate, true) })
+        });
+        assert_eq!(rep.denied_skipped, 1);
+        assert_eq!(rep.elevate.len(), 2, "{:?}", rep.elevate);
+        assert!(rep.errors.is_empty() && rep.done.is_empty() && !rep.cancelled);
+        assert_eq!(pol.asked, 2, "套用全部後第三項不再問");
+        assert_eq!(rep.elevate[0], ElevOp::Copy { src: a.join("資料夾"), dst: prot.join("資料夾"), merge: false });
+        // 模擬提權：權限打開後由輔助程式執行
+        std::fs::set_permissions(&prot, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let res = crate::elevate::execute(&crate::elevate::ElevJob::new(rep.elevate.clone()));
+        assert!(res.results.iter().all(|r| r.ok), "{:?}", res);
+        assert_eq!(std::fs::read_to_string(prot.join("資料夾/內/f.txt")).unwrap(), "f");
+        // 2. 取消：整個工作停止
+        std::fs::set_permissions(&prot, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let srcs2: Vec<PathBuf> = vec![a.join("x.txt"), a.join("y.txt")];
+        let mut n = 0;
+        let rep2 = transfer_ex(&srcs2, &prot, false, &OpCtl::default(), &mut |_, _| Conflict::Skip, &mut |_| {
+            n += 1;
+            Denied::Cancel
+        });
+        assert!(rep2.cancelled && n == 1 && rep2.elevate.is_empty());
+        // 3. 移動：來源資料夾唯讀 → 複製成功但來源刪不掉 → 提權送回收筒
+        let ro = d.path().join("ro");
+        std::fs::create_dir(&ro).unwrap();
+        std::fs::write(ro.join("m.txt"), "m").unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let out = d.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let rep3 = transfer_ex(&[ro.join("m.txt")], &out, true, &OpCtl::default(), &mut |_, _| Conflict::Skip, &mut |_| Denied::Elevate);
+        std::fs::set_permissions(&prot, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if rep3.errors.iter().any(|e| e.contains("送回收筒")) {
+            eprintln!("此環境沒有可用的回收筒：{:?}", rep3.errors);
+            return;
+        }
+        assert_eq!(rep3.done.len(), 1, "{:?}", rep3);
+        assert!(out.join("m.txt").exists());
+        assert_eq!(rep3.elevate, vec![ElevOp::Trash { path: ro.join("m.txt") }], "{:?}", rep3);
+    }
     #[test]
     fn transfer_conflicts() {
         let d = tempfile::tempdir().unwrap();
