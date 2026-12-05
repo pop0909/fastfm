@@ -162,7 +162,10 @@ impl RenameTool {
                     for it in &items[range] {
                         ui.horizontal(|ui| {
                             let old = it.from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                            ui.add_sized([240.0, 18.0], egui::Label::new(old).truncate());
+                            ui.allocate_ui_with_layout(egui::vec2(240.0, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.set_min_width(240.0);
+                                ui.add(egui::Label::new(old).truncate());
+                            });
                             ui.label("→");
                             let col = if it.problem.blocking() {
                                 Color32::LIGHT_RED
@@ -518,8 +521,8 @@ impl SpaceTool {
         let rows = tree.rows(&self.cur);
         let parent_total = tree.total(&self.cur).max(1);
         let max = rows.first().map(|r| r.size).unwrap_or(1).max(1);
+        ui.spacing_mut().item_spacing.y = 0.0;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 24.0, rows.len(), |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
             for r in &rows[range] {
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
                 let p = ui.painter();

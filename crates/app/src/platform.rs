@@ -96,6 +96,93 @@ mod imp {
             Some((c.WorkingSetSize as u64, c.PrivateUsage as u64))
         }
     }
+
+    // ── 系統剪貼簿（CF_HDROP，與檔案總管互通）──
+    use windows::Win32::Foundation::{HANDLE, HGLOBAL, POINT, BOOL};
+    use windows::Win32::System::DataExchange::*;
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
+
+    unsafe fn put(fmt: u32, bytes: &[u8]) -> bool {
+        let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else { return false };
+        let p = GlobalLock(h) as *mut u8;
+        if p.is_null() {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+        let _ = GlobalUnlock(h);
+        SetClipboardData(fmt, HANDLE(h.0)).is_ok()
+    }
+
+    pub fn set_clipboard_files(paths: &[PathBuf], cut: bool) -> bool {
+        unsafe {
+            if OpenClipboard(HWND::default()).is_err() {
+                return false;
+            }
+            let _ = EmptyClipboard();
+            // DROPFILES + 以 \0 分隔、\0\0 結尾的寬字元路徑清單
+            let mut list: Vec<u16> = Vec::new();
+            for p in paths {
+                list.extend(p.as_os_str().encode_wide());
+                list.push(0);
+            }
+            list.push(0);
+            let hdr = std::mem::size_of::<DROPFILES>();
+            let mut buf = vec![0u8; hdr + list.len() * 2];
+            let df = DROPFILES { pFiles: hdr as u32, pt: POINT::default(), fNC: BOOL(0), fWide: BOOL(1) };
+            std::ptr::copy_nonoverlapping(&df as *const _ as *const u8, buf.as_mut_ptr(), hdr);
+            std::ptr::copy_nonoverlapping(list.as_ptr() as *const u8, buf.as_mut_ptr().add(hdr), list.len() * 2);
+            let ok = put(CF_HDROP.0 as u32, &buf);
+            let eff = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+            let effect: u32 = if cut { 2 } else { 5 };
+            put(eff, &effect.to_le_bytes());
+            let txt: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+            let mut t: Vec<u16> = txt.join("\r\n").encode_utf16().collect();
+            t.push(0);
+            put(CF_UNICODETEXT.0 as u32, std::slice::from_raw_parts(t.as_ptr() as *const u8, t.len() * 2));
+            let _ = CloseClipboard();
+            ok
+        }
+    }
+
+    pub fn get_clipboard_files() -> Option<(Vec<PathBuf>, bool)> {
+        use std::os::windows::ffi::OsStringExt;
+        unsafe {
+            IsClipboardFormatAvailable(CF_HDROP.0 as u32).ok()?;
+            OpenClipboard(HWND::default()).ok()?;
+            let res = (|| {
+                let h = GetClipboardData(CF_HDROP.0 as u32).ok()?;
+                let hdrop = HDROP(h.0);
+                let n = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+                let mut v = Vec::new();
+                for i in 0..n {
+                    let len = DragQueryFileW(hdrop, i, None) as usize;
+                    let mut b = vec![0u16; len + 1];
+                    DragQueryFileW(hdrop, i, Some(&mut b));
+                    b.truncate(len);
+                    v.push(PathBuf::from(std::ffi::OsString::from_wide(&b)));
+                }
+                let eff = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+                let mut cut = false;
+                if let Ok(he) = GetClipboardData(eff) {
+                    let p = GlobalLock(HGLOBAL(he.0)) as *const u32;
+                    if !p.is_null() {
+                        cut = *p & 2 != 0 && *p & 1 == 0;
+                        let _ = GlobalUnlock(HGLOBAL(he.0));
+                    }
+                }
+                Some((v, cut))
+            })();
+            let _ = CloseClipboard();
+            res.filter(|(v, _)| !v.is_empty())
+        }
+    }
+
+    /// Ctrl+V 是否按下（系統剪貼簿沒有文字時 egui 不會送出 Paste 事件，所以直接查鍵盤狀態）
+    pub fn ctrl_v_down() -> bool {
+        unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 && (GetAsyncKeyState(0x56) as u16 & 0x8000) != 0 }
+    }
 }
 
 #[cfg(not(windows))]
@@ -113,6 +200,15 @@ mod imp {
     }
     pub fn drives() -> Vec<PathBuf> {
         vec![PathBuf::from("/")]
+    }
+    pub fn set_clipboard_files(_p: &[PathBuf], _cut: bool) -> bool {
+        false
+    }
+    pub fn get_clipboard_files() -> Option<(Vec<PathBuf>, bool)> {
+        None
+    }
+    pub fn ctrl_v_down() -> bool {
+        false
     }
     pub fn memory() -> Option<(u64, u64)> {
         let s = std::fs::read_to_string("/proc/self/status").ok()?;
@@ -137,6 +233,15 @@ pub fn drives() -> Vec<PathBuf> {
 }
 pub fn memory() -> Option<(u64, u64)> {
     imp::memory()
+}
+pub fn set_clipboard_files(p: &[PathBuf], cut: bool) -> bool {
+    imp::set_clipboard_files(p, cut)
+}
+pub fn get_clipboard_files() -> Option<(Vec<PathBuf>, bool)> {
+    imp::get_clipboard_files()
+}
+pub fn ctrl_v_down() -> bool {
+    imp::ctrl_v_down()
 }
 
 /// 「本機」虛擬路徑（列出磁碟）

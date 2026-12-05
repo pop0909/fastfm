@@ -486,9 +486,11 @@ impl Tab {
     pub fn list_ui(&mut self, ui: &mut Ui, pane_id: usize, actions: &mut Vec<Action>) {
         let search = self.mode == Mode::Search;
         let full_w = ui.available_width();
-        let (w_size, w_time, w_kind) = (86.0, 128.0, 70.0);
-        let w_dir = if search { (full_w * 0.35).max(120.0) } else { 0.0 };
-        let w_name = (full_w - w_size - w_time - w_kind - w_dir - 16.0).max(80.0);
+        let (w_size, w_time) = (80.0, 124.0);
+        // 搜尋模式不顯示類型欄，名稱與所在資料夾各占一半
+        let w_kind = if search { 0.0 } else { 64.0 };
+        let rest = (full_w - w_size - w_time - w_kind - 16.0).max(120.0);
+        let (w_name, w_dir) = if search { (rest * 0.5, rest * 0.5) } else { (rest, 0.0) };
         // 標題列：點擊排序
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -514,7 +516,9 @@ impl Tab {
             if search {
                 hdr(ui, "所在資料夾", None, w_dir);
             }
-            hdr(ui, "類型", Some(SortKey::Kind), w_kind);
+            if !search {
+                hdr(ui, "類型", Some(SortKey::Kind), w_kind);
+            }
             hdr(ui, "大小", Some(SortKey::Size), w_size);
             hdr(ui, "修改日期", Some(SortKey::Modified), w_time);
         });
@@ -524,6 +528,8 @@ impl Tab {
         }
         let n = self.view.len();
         let tz = local_offset_secs();
+        // show_rows 的列高會加上 item_spacing，設 0 讓列高正好是 ROW_H（捲動定位才準）
+        ui.spacing_mut().item_spacing.y = 0.0;
         let mut sa = egui::ScrollArea::vertical().id_salt(("list", pane_id)).auto_shrink([false, false]);
         if let Some(y) = self.scroll_set.take() {
             sa = sa.vertical_scroll_offset(y);
@@ -571,10 +577,12 @@ impl Tab {
                     p.text(egui::pos2(x, y), Align2::LEFT_CENTER, parent.unwrap_or_default(), small.clone(), weak);
                     x += w_dir;
                 }
-                let p = painter.with_clip_rect(col_rect(x, w_kind));
-                let kind = if e.is_dir { "資料夾".to_string() } else { e.extension_lower().to_uppercase() };
-                p.text(egui::pos2(x, y), Align2::LEFT_CENTER, kind, small.clone(), weak);
-                x += w_kind;
+                if !search {
+                    let p = painter.with_clip_rect(col_rect(x, w_kind));
+                    let kind = if e.is_dir { "資料夾".to_string() } else { e.extension_lower().to_uppercase() };
+                    p.text(egui::pos2(x, y), Align2::LEFT_CENTER, kind, small.clone(), weak);
+                    x += w_kind;
+                }
                 if !e.is_dir {
                     painter.text(egui::pos2(x + w_size - 10.0, y), Align2::RIGHT_CENTER, format_size(e.size), small.clone(), weak);
                 }

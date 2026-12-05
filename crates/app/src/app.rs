@@ -58,6 +58,8 @@ pub struct App {
     mem_at: Instant,
     exit_at: Option<Instant>,
     split: f32,
+    ctrl_v_was_down: bool,
+    tab_switch: bool,
 }
 
 fn home() -> PathBuf {
@@ -100,6 +102,8 @@ impl App {
             mem_at: Instant::now() - Duration::from_secs(10),
             exit_at: None,
             split: 0.5,
+            ctrl_v_was_down: false,
+            tab_switch: false,
         }
     }
 
@@ -174,10 +178,13 @@ impl App {
     }
 
     fn paste(&mut self, ctx: &egui::Context) {
-        let Some((srcs, cut)) = self.clip.clone() else {
+        // 先看系統剪貼簿（可貼上從檔案總管複製的檔案），沒有再用內部剪貼簿
+        let sys = platform::get_clipboard_files();
+        let Some((srcs, cut)) = sys.or_else(|| self.clip.clone()) else {
             self.status = "剪貼簿是空的".into();
             return;
         };
+        crate::log(&format!("paste {} items cut={}", srcs.len(), cut));
         let Some(dest) = self.current_dir() else {
             self.status = "請先進入要貼上的資料夾".into();
             return;
@@ -208,7 +215,7 @@ impl App {
             }
             OpDone {
                 msg: if errs.is_empty() {
-                    format!("已{} {} 個項目", if cut { "移動" } else { "複製" }, n)
+                    format!("已貼上（{}）{} 個項目到 {}", if cut { "移動" } else { "複製" }, n, dest.display())
                 } else {
                     format!("完成，但有 {} 個失敗：{}", errs.len(), errs[0])
                 },
@@ -245,8 +252,11 @@ impl App {
                 let cut = matches!(a, Action::Cut);
                 let sel = self.panes[pi].tab_ref().selected_paths();
                 if !sel.is_empty() {
-                    let txt: Vec<String> = sel.iter().map(|p| p.display().to_string()).collect();
-                    ctx.copy_text(txt.join("\r\n"));
+                    // 放到系統剪貼簿（CF_HDROP），可直接貼到檔案總管；失敗時退回文字
+                    if !platform::set_clipboard_files(&sel, cut) {
+                        let txt: Vec<String> = sel.iter().map(|p| p.display().to_string()).collect();
+                        ctx.copy_text(txt.join("\r\n"));
+                    }
                     self.status = format!("已{} {} 個項目", if cut { "剪下" } else { "複製" }, sel.len());
                     self.clip = Some((sel, cut));
                 }
@@ -307,6 +317,9 @@ impl App {
 
     fn handle_keys(&mut self, ctx: &egui::Context, actions: &mut Vec<(usize, Action)>) {
         let pi = self.active;
+        let chord = platform::ctrl_v_down();
+        let chord_edge = chord && !self.ctrl_v_was_down;
+        self.ctrl_v_was_down = chord;
         // 對話框優先
         if self.confirm.is_some() || self.single_rename.is_some() {
             return;
@@ -339,9 +352,14 @@ impl App {
         } else if c(Modifiers::COMMAND, Key::Tab) {
             let p = &mut self.panes[pi];
             p.active = (p.active + 1) % p.tabs.len();
-        } else if c(Modifiers::NONE, Key::Tab) || c(Modifiers::SHIFT, Key::Tab) {
-            if self.dual {
-                self.active = 1 - self.active;
+        }
+        if std::mem::take(&mut self.tab_switch) && self.dual {
+            self.active = 1 - self.active;
+            // 切過去的窗格沒有游標時，選第一個項目
+            let t = self.panes[self.active].tab();
+            if t.cursor.is_none() && !t.view.is_empty() {
+                t.cursor = Some(0);
+                t.selected.insert(t.view[0]);
             }
         }
         if c(Modifiers::COMMAND | Modifiers::SHIFT, Key::N) {
@@ -355,14 +373,22 @@ impl App {
         }
         // Ctrl+C/X/V 在 egui 中是 Copy/Cut/Paste 事件
         let evs: Vec<egui::Event> = ctx.input(|i| i.events.clone());
+        let mut pasted = false;
         for e in evs {
             match e {
                 egui::Event::Copy => actions.push((pi, Action::Copy)),
                 egui::Event::Cut => actions.push((pi, Action::Cut)),
-                egui::Event::Paste(_) => actions.push((pi, Action::Paste)),
-                egui::Event::Key { key: Key::V, pressed: true, modifiers, .. } if modifiers.command => actions.push((pi, Action::Paste)),
+                egui::Event::Paste(_) | egui::Event::Key { key: Key::V, pressed: true, modifiers: Modifiers { ctrl: true, .. }, .. } => {
+                    pasted = true;
+                }
                 _ => {}
             }
+        }
+        if chord_edge {
+            pasted = true;
+        }
+        if pasted {
+            actions.push((pi, Action::Paste));
         }
         let mut acts = vec![];
         self.panes[pi].tab().handle_nav_keys(ctx, &mut acts);
@@ -521,8 +547,32 @@ fn pane_ui(
 }
 
 impl eframe::App for App {
+    /// 在 egui 處理焦點之前攔截 Tab：沒有文字框焦點時用來切換左右窗格，
+    /// 不讓 egui 把焦點移到按鈕上（否則 Enter 會按到按鈕）。
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if ctx.wants_keyboard_input() || self.confirm.is_some() || self.single_rename.is_some() {
+            return;
+        }
+        raw.events.retain(|e| match e {
+            egui::Event::Key { key: Key::Tab, pressed, modifiers, .. } if !modifiers.ctrl && !modifiers.alt => {
+                if *pressed {
+                    self.tab_switch = true;
+                }
+                false
+            }
+            _ => true,
+        });
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame_no += 1;
+        // 非文字框的焦點（按鈕等）一律放掉，讓方向鍵/Enter 操作清單
+        let no_windows = self.confirm.is_none() && self.single_rename.is_none() && !self.rename_tool.open && !self.dupes.open && !self.space.open;
+        if no_windows && !ctx.wants_keyboard_input() {
+            if let Some(id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+        }
         // 1. 背景工作
         for p in &mut self.panes {
             for t in &mut p.tabs {
