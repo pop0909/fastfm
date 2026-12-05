@@ -1,4 +1,4 @@
-# FastFM 檔案管理器（第一版）
+# FastFM 檔案管理器（第二版：Win11 風格改版）
 
 Rust + egui/eframe（glow）寫的 Windows 檔案管理器，單一 exe、不需安裝任何執行環境。
 
@@ -32,3 +32,13 @@ Ctrl+T 新分頁、Ctrl+W 關閉分頁、Ctrl+Tab 切換分頁、Tab 切換左�
 
 ## 自動化參數（測試用）
 `fastfm.exe [左路徑] [--right=路徑] [--select=檔名] [--search=關鍵字] [--tool=rename|dupes|space] [--autorun] [--single] [--exit-after-list]`；設定環境變數 `FASTFM_LOG=檔案` 會記錄列舉/搜尋耗時。
+
+## 第二版改版重點
+- 外觀：Windows 11 Fluent 風格（圓角、較高列高、淺色／深色／跟隨系統、8 種強調色＋自訂）、Phosphor 向量圖示（依副檔名上色）、指令列（圖示＋文字）、麵包屑網址列（點路段跳轉、點空白處輸入路徑）、狀態列（選取大小、記憶體、檢視切換）。Windows 上用 DwmSetWindowAttribute 套深色標題列與圓角（失敗則忽略）。
+- 操作：左側導覽窗格（桌面／下載／文件／圖片／影片／音樂、已釘選、各磁碟；可拖放、右鍵釘選）、單擊選取／雙擊開啟（兩下須點同一項）、Ctrl／Shift 多選、框選、右鍵選單（含「顯示更多選項」＝系統原生選單）、拖放（窗格間、拖到資料夾或導覽窗格、從檔案總管拖入＝複製、拖出視窗交給 Windows OLE）、行內重新命名、資料夾變更自動重新整理（notify，300 ms 去抖動，保留選取與捲動位置）。
+- 自訂：單／雙窗格隨時切換、導覽與預覽窗格可收合與拖曳寬度、詳細資料／清單／大圖示檢視、欄位可開關／拖曳改寬／點標題排序、主題、強調色、字型大小、介面縮放、列高、所有快捷鍵可改。分頁、路徑、窗格寬度與設定存到 `%APPDATA%\fastfm\settings.json`，下次開啟還原。
+- 刪除一律送資源回收筒並先確認。
+
+## 測試
+- `cargo test -p fastfm`：23 個測試，其中 22 個是用真實 RawInput 驅動完整 App 的滑鼠／鍵盤測試（`crates/app/src/mouse_tests.rs`，元件位置由 `testhook.rs` 提供）。
+- `shot2.sh`：wine＋Xvfb＋xdotool 截圖；`measure.sh`：閒置 RSS／CPU 與 10 萬項列舉時間。

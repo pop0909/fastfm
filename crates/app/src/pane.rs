@@ -719,12 +719,25 @@ impl Tab {
         let mut fixed_sum: f32 = fixed.iter().map(|f| f.2).sum();
         // 視窗太窄：等比例縮小固定欄，讓名稱欄至少保有 160px，所有欄位都看得到
         let min_name = 160.0;
+        let min_w = |code: u8| match code {
+            0 => 120.0,
+            1 => 128.0,
+            2 => 56.0,
+            _ => 70.0,
+        };
         if fixed_sum > 0.0 && content_w - fixed_sum < min_name {
-            let k = ((content_w - min_name) / fixed_sum).clamp(0.2, 1.0);
+            let k = ((content_w - min_name) / fixed_sum).clamp(0.0, 1.0);
             for f in fixed.iter_mut() {
-                f.2 = (f.2 * k).max(40.0);
+                f.2 = (f.2 * k).max(min_w(f.3));
             }
             fixed_sum = fixed.iter().map(|f| f.2).sum();
+            // 仍然放不下：依序隱藏「類型」「修改日期」
+            for drop in [2u8, 1u8] {
+                if content_w - fixed_sum < min_name {
+                    fixed.retain(|f| f.3 != drop);
+                    fixed_sum = fixed.iter().map(|f| f.2).sum();
+                }
+            }
         }
         let w_name = (content_w - fixed_sum).max(80.0);
 
@@ -850,6 +863,7 @@ impl Tab {
             let mods = ctx.input(|i| i.modifiers);
             let mut ctx_menu_item: Option<(Rect, egui::Response)> = None;
             let mut evs: Vec<Ev> = Vec::new();
+            let root_view = platform::is_root_view(&self.path) && self.mode == Mode::Dir;
 
             for line in first..last {
                 for col in 0..per_line {
@@ -904,7 +918,7 @@ impl Tab {
                         painter.rect_filled(bar, 2.0, acc);
                     }
                     let ext = if e.is_dir { String::new() } else { e.extension_lower() };
-                    let (glyph, gcol) = theme::file_icon(&ext, e.is_dir);
+                    let (glyph, gcol) = if root_view { (ph::HARD_DRIVE, text_col) } else { theme::file_icon(&ext, e.is_dir) };
                     let editing = matches!(&self.renaming, Some((rid, _, _)) if *rid == id);
                     match self.view_mode {
                         ViewMode::Grid => {
@@ -920,7 +934,7 @@ impl Tab {
                                 }
                             }
                             if !drew {
-                                painter.text(icon_area.center(), Align2::CENTER_CENTER, glyph, theme::icon_font(56.0, e.is_dir), gcol);
+                                painter.text(icon_area.center(), Align2::CENTER_CENTER, glyph, theme::icon_font(56.0, e.is_dir && !root_view), gcol);
                             }
                             let tr = Rect::from_min_max(Pos2::new(r.left() + 4.0, icon_area.bottom() + 2.0), Pos2::new(r.right() - 4.0, r.bottom() - 2.0));
                             if !editing {
@@ -934,7 +948,7 @@ impl Tab {
                         }
                         _ => {
                             let y = r.center().y;
-                            painter.text(Pos2::new(r.left() + 20.0, y), Align2::CENTER_CENTER, glyph, theme::icon_font(s.font_size + 4.0, e.is_dir), gcol);
+                            painter.text(Pos2::new(r.left() + 20.0, y), Align2::CENTER_CENTER, glyph, theme::icon_font(s.font_size + 4.0, e.is_dir && !root_view), gcol);
                             let nw = if self.view_mode == ViewMode::Details { w_name } else { cell_w };
                             let nr = Rect::from_min_max(Pos2::new(r.left() + 36.0, r.top()), Pos2::new(r.left() + nw - 6.0, r.bottom()));
                             if !editing {
@@ -1150,10 +1164,8 @@ impl Tab {
                                         break;
                                     }
                                     let ir = item_rect(pos).translate(-origin.to_vec2()).shrink(2.0);
-                                    let hit = match self.view_mode {
-                                        ViewMode::Details => ir.intersects(sel) && sel.min.x < w_name,
-                                        _ => ir.intersects(sel),
-                                    };
+                                    // 框到的列就選取（不限定名稱欄），比較直覺
+                                    let hit = ir.intersects(sel);
                                     if hit {
                                         set.insert(self.view[pos]);
                                         lastpos = Some(pos);

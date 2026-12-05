@@ -1044,13 +1044,16 @@ impl App {
                 self.dragging_out = false;
             }
             let m = ctx.input(|i| i.modifiers);
-            let hint = if m.command || m.ctrl { "複製" } else if m.shift { "移動" } else { "預設：同磁碟移動、跨磁碟複製（Ctrl 複製／Shift 移動）" };
+            let hint = if m.command || m.ctrl { "複製" } else if m.shift { "移動" } else { "同磁碟移動 · Ctrl 複製 · Shift 移動" };
             let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("dragtip")));
             let text = format!("{} {} 個項目 · {}", ph::FILES, pl.paths.len(), hint);
             let font = FontId::proportional(13.0);
             let tc = ctx.style().visuals.text_color();
             let g = ctx.fonts(|f| f.layout_no_wrap(text, font, tc));
-            let r = Rect::from_min_size(p + Vec2::new(16.0, 18.0), g.size() + Vec2::new(16.0, 10.0));
+            let mut r = Rect::from_min_size(p + Vec2::new(16.0, 18.0), g.size() + Vec2::new(16.0, 10.0));
+            if r.right() > screen.right() - 4.0 {
+                r = r.translate(Vec2::new(-(r.width() + 28.0), 0.0));
+            }
             painter.rect_filled(r, 6.0, ctx.style().visuals.window_fill);
             painter.rect_stroke(r, 6.0, Stroke::new(1.0_f32, theme::accent(&self.s)), egui::StrokeKind::Inside);
             painter.galley(r.min + Vec2::new(8.0, 5.0), g, Color32::WHITE);
@@ -1155,7 +1158,8 @@ impl App {
         let pi = self.active;
         egui::TopBottomPanel::top("cmdbar").frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(8, 6))).show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().button_padding = Vec2::new(8.0, 5.0);
                 let has_sel = { let t = self.panes[pi].tab(); t.has_selection() || t.cursor.is_some() };
                 let in_dir = self.current_dir_of(pi).is_some();
                 let font = self.s.font_size;

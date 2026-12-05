@@ -45,7 +45,7 @@ pub fn apply(ctx: &egui::Context, s: &Settings) {
                 v.faint_bg_color = Color32::from_rgb(40, 40, 40);
                 v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_gray(58));
                 v.widgets.inactive.weak_bg_fill = Color32::from_rgb(45, 45, 45);
-                v.widgets.inactive.bg_fill = Color32::from_rgb(45, 45, 45);
+                v.widgets.inactive.bg_fill = Color32::from_rgb(72, 72, 72);
                 v.widgets.hovered.weak_bg_fill = Color32::from_rgb(55, 55, 55);
                 v.widgets.hovered.bg_fill = Color32::from_rgb(55, 55, 55);
             } else {
@@ -55,7 +55,7 @@ pub fn apply(ctx: &egui::Context, s: &Settings) {
                 v.faint_bg_color = Color32::from_rgb(247, 247, 247);
                 v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_gray(222));
                 v.widgets.inactive.weak_bg_fill = Color32::from_rgb(251, 251, 251);
-                v.widgets.inactive.bg_fill = Color32::from_rgb(251, 251, 251);
+                v.widgets.inactive.bg_fill = Color32::from_rgb(214, 214, 214);
                 v.widgets.hovered.weak_bg_fill = Color32::from_rgb(234, 234, 234);
                 v.widgets.hovered.bg_fill = Color32::from_rgb(234, 234, 234);
             }
@@ -69,6 +69,7 @@ pub fn apply(ctx: &egui::Context, s: &Settings) {
             v.window_shadow = egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(if dark { 90 } else { 40 }) };
             v.popup_shadow = egui::epaint::Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(if dark { 90 } else { 35 }) };
             v.indent_has_left_vline = false;
+            v.slider_trailing_fill = true;
             let sp = &mut st.spacing;
             sp.item_spacing = egui::vec2(8.0, 6.0);
             sp.button_padding = egui::vec2(10.0, 5.0);
