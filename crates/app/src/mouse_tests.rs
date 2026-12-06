@@ -1269,8 +1269,8 @@ fn recycle_bin_browse_restore_conflict_purge_twice_confirm_and_empty() {
         fb.put(&d.path().join(n), 1_700_000_000 + i as i64).unwrap();
     }
     std::fs::write(d.path().join("file02.txt"), "new").unwrap();
-    crate::recyclebin::set_bin(fb.clone());
     let mut h = H::new(d.path(), d.path());
+    crate::recyclebin::set_bin(fb.clone());
     h.settle();
     // 網址列輸入「資源回收筒」
     h.click_addr("p0.addr");
@@ -2202,4 +2202,184 @@ fn context_menus_never_squeezed_after_narrow_menu_dpi_and_right_edge() {
         }
         h.key(Key::Escape);
     }
+}
+
+// ───────── 資源回收筒：拖出來還原（和檔案總管一樣是「移動」，原始名稱） ─────────
+
+use fastfm_core::recycle::RecycleBin as _;
+
+struct BinGuard;
+impl Drop for BinGuard {
+    fn drop(&mut self) {
+        crate::recyclebin::set_bin(Arc::new(fastfm_core::recycle::SysBin));
+    }
+}
+
+/// 左窗格開資源回收筒（裡面有 a.txt、吳 b.txt、資料夾/內容），右窗格是空的目的資料夾 dest（內有子資料夾 sub）
+fn bin_drag_setup() -> (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir, Arc<fastfm_core::recycle::FakeBin>, BinGuard) {
+    use fastfm_core::recycle::FakeBin;
+    let home = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("a.txt"), "A").unwrap();
+    std::fs::write(home.path().join("吳 b.txt"), "B").unwrap();
+    std::fs::create_dir_all(home.path().join("資料夾").join("深")).unwrap();
+    std::fs::write(home.path().join("資料夾").join("深").join("內容.txt"), "X").unwrap();
+    std::fs::create_dir(dest.path().join("sub")).unwrap();
+    let fb = Arc::new(FakeBin::new(store.path().to_path_buf()));
+    for (i, n) in ["a.txt", "吳 b.txt", "資料夾"].iter().enumerate() {
+        fb.put(&home.path().join(n), 1_700_000_000 + i as i64).unwrap();
+    }
+    (home, dest, store, fb, BinGuard)
+}
+
+fn open_bin_left(h: &mut H, fb: &Arc<fastfm_core::recycle::FakeBin>, n: usize) {
+    // 全域回收筒要在拿到 H 的鎖之後才換（測試是平行跑的）
+    crate::recyclebin::set_bin(fb.clone());
+    let ctx = h.ctx.clone();
+    h.app.panes[0].tab_mut().navigate(PathBuf::from(platform::BIN_PATH), &ctx);
+    h.wait_until(|h| h.tab(0).in_bin && h.tab(0).entries.len() == n);
+    h.settle();
+    assert!(h.tab(0).in_bin && h.tab(0).entries.len() == n, "回收筒應有 {} 項：{}", n, h.tab(0).entries.len());
+}
+
+fn grab(h: &mut H, name: &str) -> Pos2 {
+    let r = h.rect(&format!("p0.item.{}", name));
+    Pos2::new(r.left() + 50.0, r.center().y)
+}
+
+#[test]
+fn bin_drag_multi_select_to_other_pane_moves_with_original_names() {
+    let (home, dest, _store, fb, _g) = bin_drag_setup();
+    let mut h = H::new(home.path(), dest.path());
+    open_bin_left(&mut h, &fb, 3);
+    // 多選：a.txt + 資料夾（檔案＋資料夾）
+    h.click("p0.item.a.txt");
+    h.mods = Modifiers::CTRL | Modifiers::COMMAND;
+    h.click("p0.item.資料夾");
+    h.mods = Modifiers::NONE;
+    assert_eq!(h.selected_names(0), vec!["a.txt", "資料夾"]);
+    let from = grab(&mut h, "資料夾");
+    let bg = h.rect("p1.bg");
+    h.drag(from, bg.center());
+    h.settle();
+    assert_eq!(std::fs::read_to_string(dest.path().join("a.txt")).unwrap(), "A", "用原始名稱落地");
+    assert_eq!(std::fs::read_to_string(dest.path().join("資料夾").join("深").join("內容.txt")).unwrap(), "X", "整個資料夾連內容");
+    assert!(!home.path().join("a.txt").exists() && !home.path().join("資料夾").exists(), "是搬到放開的位置，不是回原位");
+    let left: Vec<String> = fb.list().unwrap().into_iter().map(|i| i.name).collect();
+    assert_eq!(left, vec!["吳 b.txt"], "拖出去的兩項離開回收筒，沒拖的留著");
+    assert_eq!(h.tab(0).entries.len(), 1, "放開後回收筒清單立刻更新");
+    assert!(h.tab(1).entries.iter().any(|e| e.name() == "a.txt"), "目的窗格也要更新");
+    assert!(h.app.status.contains("移動"), "status={}", h.app.status);
+}
+
+#[test]
+fn bin_drag_onto_folder_row_tab_and_nav() {
+    let (home, dest, _store, fb, _g) = bin_drag_setup();
+    let mut h = H::new(home.path(), dest.path());
+    open_bin_left(&mut h, &fb, 3);
+    // 拖到右窗格的資料夾列（sub）
+    let from = grab(&mut h, "a.txt");
+    let sub = h.rect("p1.item.sub");
+    h.drag(from, sub.center());
+    h.settle();
+    assert_eq!(std::fs::read_to_string(dest.path().join("sub").join("a.txt")).unwrap(), "A", "放到資料夾列＝進那個資料夾");
+    assert!(!dest.path().join("a.txt").exists());
+    // 拖到右窗格的分頁（＝該分頁的資料夾）
+    let from = grab(&mut h, "吳 b.txt");
+    let tab = h.rect("p1.tab.0");
+    h.drag(from, tab.center());
+    h.settle();
+    assert_eq!(std::fs::read_to_string(dest.path().join("吳 b.txt")).unwrap(), "B", "放到分頁＝該分頁資料夾");
+    // 拖到側邊欄釘選的資料夾
+    h.app.s.pinned.push(dest.path().join("sub"));
+    h.frame(vec![]);
+    let from = grab(&mut h, "資料夾");
+    let n = h.rect("nav.sub");
+    h.drag(from, n.center());
+    h.settle();
+    assert!(dest.path().join("sub").join("資料夾").join("深").join("內容.txt").exists(), "放到側邊欄項目");
+    assert!(fb.list().unwrap().is_empty(), "三項都離開回收筒");
+    assert!(h.tab(0).entries.is_empty(), "回收筒清單已清空");
+}
+
+#[test]
+fn bin_drag_name_collision_asks_like_explorer_and_keeps_both() {
+    let (home, dest, _store, fb, _g) = bin_drag_setup();
+    std::fs::write(dest.path().join("a.txt"), "既有的").unwrap();
+    let mut h = H::new(home.path(), dest.path());
+    open_bin_left(&mut h, &fb, 3);
+    let from = grab(&mut h, "a.txt");
+    let bg = h.rect("p1.bg");
+    h.drag(from, bg.center());
+    h.settle();
+    assert!(h.app.conflict_pending(), "同名要詢問（取代／略過／兩者都保留）");
+    h.click("conflict.keepboth");
+    h.settle();
+    assert_eq!(std::fs::read_to_string(dest.path().join("a.txt")).unwrap(), "既有的", "既有檔案不被覆蓋");
+    assert_eq!(std::fs::read_to_string(dest.path().join("a (2).txt")).unwrap(), "A", "兩者都保留＝新名稱，內容是回收筒的");
+    assert_eq!(fb.list().unwrap().len(), 2);
+    // 略過：項目留在回收筒
+    std::fs::write(dest.path().join("吳 b.txt"), "舊").unwrap();
+    let from = grab(&mut h, "吳 b.txt");
+    let c = h.rect("p1.bg").center();
+    h.drag(from, c);
+    h.settle();
+    assert!(h.app.conflict_pending());
+    h.click("conflict.skip");
+    h.settle();
+    assert_eq!(std::fs::read_to_string(dest.path().join("吳 b.txt")).unwrap(), "舊");
+    assert!(fb.list().unwrap().iter().any(|i| i.name == "吳 b.txt"), "略過的項目要留在回收筒");
+}
+
+#[test]
+fn bin_drag_into_bin_does_nothing_and_plain_click_does_not_drag() {
+    let (home, dest, _store, fb, _g) = bin_drag_setup();
+    let mut h = H::new(home.path(), dest.path());
+    open_bin_left(&mut h, &fb, 3);
+    h.click("p0.item.a.txt");
+    assert!(egui::DragAndDrop::payload::<DragPayload>(&h.ctx).is_none(), "單純點擊不會留下拖放狀態");
+    // 拖到回收筒自己的空白處：不處理（回收筒不是真實資料夾）
+    let from = grab(&mut h, "a.txt");
+    let bg = h.rect("p0.bg");
+    h.drag(from, Pos2::new(bg.center().x, bg.bottom() - 20.0));
+    h.settle();
+    assert_eq!(fb.list().unwrap().len(), 3, "沒有任何項目被搬走");
+    assert!(egui::DragAndDrop::payload::<DragPayload>(&h.ctx).is_none(), "放開後拖放狀態要清掉");
+}
+
+#[test]
+fn bin_drag_payload_carries_bin_items_while_dragging() {
+    let (home, dest, _store, fb, _g) = bin_drag_setup();
+    let mut h = H::new(home.path(), dest.path());
+    open_bin_left(&mut h, &fb, 3);
+    let a = grab(&mut h, "a.txt");
+    h.frame(vec![Event::PointerMoved(a)]);
+    h.btn(a, PointerButton::Primary, true);
+    for i in 1..=6 {
+        h.frame(vec![Event::PointerMoved(a + egui::vec2(10.0 * i as f32, 0.0))]);
+    }
+    let pl = egui::DragAndDrop::payload::<DragPayload>(&h.ctx).expect("拖曳中應有 payload");
+    let items = pl.bin.as_ref().expect("回收筒拖曳要帶 BinItem（不是只有路徑）");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "a.txt");
+    let sub = h.rect("p1.item.sub").center();
+    h.frame(vec![Event::PointerMoved(sub)]);
+    h.btn(sub, PointerButton::Primary, false);
+    h.settle();
+}
+
+#[test]
+fn file_drag_onto_tab_of_other_pane_copies_there() {
+    let d = data();
+    let dest = tempfile::tempdir().unwrap();
+    let mut h = H::new(d.path(), dest.path());
+    let a = h.rect("p0.item.file05.txt");
+    let tab = h.rect("p1.tab.0");
+    h.mods = Modifiers::CTRL | Modifiers::COMMAND;
+    h.drag(Pos2::new(a.left() + 50.0, a.center().y), tab.center());
+    h.mods = Modifiers::NONE;
+    h.settle();
+    assert!(dest.path().join("file05.txt").exists(), "拖到另一個窗格的分頁＝放進該分頁的資料夾");
+    assert!(d.path().join("file05.txt").exists(), "Ctrl＝複製");
 }

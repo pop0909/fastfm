@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod app;
+mod binshell;
 mod args;
 mod fmreg;
 mod fonts;

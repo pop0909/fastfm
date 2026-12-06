@@ -43,7 +43,7 @@ pub fn run(dir: &Path) -> i32 {
     let only = std::env::var("FASTFM_SELFTEST_ONLY").unwrap_or_default();
     let want = |k: &str| only.is_empty() || only.split(',').any(|x| x == k);
     type Sec = fn(&mut Rep, &Path, &Path);
-    let secs: [(&str, &str, Sec); 8] = [
+    let secs: [(&str, &str, Sec); 9] = [
         ("bin", "1. 資源回收筒", t_bin),
         ("preview", "2. 預覽", t_preview),
         ("menu", "3. 原生右鍵選單（只列舉）", t_menu),
@@ -51,6 +51,7 @@ pub fn run(dir: &Path) -> i32 {
         ("ops", "5. 檔案操作", t_ops),
         ("args", "6. 預設檔案管理器：命令列位置解析（只解析，不轉交、不碰登錄檔）", t_args),
         ("ipc", "7. 單一實例具名管道（測試專用管道名稱）", t_ipc),
+        ("bindrag", "9. 資源回收筒拖出來還原（只動自己送進去的測試項目）", t_bindrag),
         ("shellnew", "8. 新增▸／捷徑／ZIP／開啟檔案的方式／傳送到（開啟方式與傳送到只列舉、不執行）", t_shellnew),
     ];
     for (k, title, f) in secs {
@@ -739,4 +740,105 @@ fn t_shellnew(r: &mut Rep, _dir: &Path, work: &Path) {
         None => r.check(false, "找不到 SendTo 資料夾"),
     }
     r.line(&format!("    終端機：{}（沒有啟動）", crate::shellx::find_wt().map(|p| format!("Windows Terminal {}", p.display())).unwrap_or_else(|| "沒有 wt.exe，會用 PowerShell".into())));
+}
+
+// ───────── 9. 資源回收筒：拖出來還原 ─────────
+fn t_bindrag(r: &mut Rep, _dir: &Path, work: &Path) {
+    use fastfm_core::recycle::{restore_items_to, BinItem};
+    let root = work.join("bindrag");
+    let _ = std::fs::remove_dir_all(&root);
+    let src = root.join("src");
+    let d1 = root.join("dest_direct");
+    let d2 = root.join("dest_shell");
+    for d in [&src, &d1, &d2] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let tag = std::process::id();
+    let bin = crate::recyclebin::bin();
+    let total_before = bin.list().map(|v| v.len()).unwrap_or(0);
+    let mine = |names: &[String]| -> Vec<BinItem> {
+        bin.list().unwrap_or_default().into_iter().filter(|i| names.contains(&i.name) && same_dir(&i.original_parent, &src)).collect()
+    };
+    let r_exists = |i: &BinItem| std::path::Path::new(&i.id).symlink_metadata().is_ok();
+    let i_exists = |i: &BinItem| fastfm_core::rbin::i_path_for(std::path::Path::new(&i.id)).map(|p| p.symlink_metadata().is_ok()).unwrap_or(false);
+    let ctl = fastfm_core::ops::OpCtl::default();
+    let skip = |_: &BinItem, _: &Path| fastfm_core::ops::Conflict::Skip;
+    let no_trash = |_: &Path| -> Result<(), String> { Err("不該發生".into()) };
+
+    // A. FastFM 內部拖放：多選（檔案＋資料夾）搬到資料夾，原始名稱、$I 移除
+    let na = format!("吳拖出_a_{}.txt", tag);
+    let nb = format!("吳拖出_b_{}.txt", tag);
+    let nd = format!("吳拖出_資料夾_{}", tag);
+    std::fs::write(src.join(&na), "AAA 吳").unwrap();
+    std::fs::write(src.join(&nb), "BBB").unwrap();
+    std::fs::create_dir_all(src.join(&nd).join("深")).unwrap();
+    std::fs::write(src.join(&nd).join("深").join("內.txt"), "XXX").unwrap();
+    let names = vec![na.clone(), nb.clone(), nd.clone()];
+    let paths: Vec<PathBuf> = names.iter().map(|n| src.join(n)).collect();
+    let tr = fastfm_core::fsops::trash_many(&paths);
+    r.check(tr.is_ok(), &format!("送 3 個自己的測試項目進回收筒 {:?}", tr.err()));
+    let items = mine(&names);
+    r.check(items.len() == 3, &format!("回收筒找到自己的 {} 項", items.len()));
+    let phys: Vec<(bool, bool)> = items.iter().map(|i| (r_exists(i), i_exists(i))).collect();
+    r.check(phys.iter().all(|p| p.0 && p.1), &format!("拖出前 $R/$I 都存在 {:?}", phys));
+    let t = Instant::now();
+    let rep = restore_items_to(&*bin, &items, Some(&d1), &|p: &Path| p.symlink_metadata().is_ok(), &mut skip.clone(), &mut |p| no_trash(p), &ctl, &|| false, &mut |_, _| fastfm_core::elevate::Denied::Skip);
+    r.check(rep.errors.is_empty() && rep.restored.len() == 3, &format!("搬出 restored={} errors={:?} ({})", rep.restored.len(), rep.errors, ms(t.elapsed())));
+    r.check(std::fs::read_to_string(d1.join(&na)).unwrap_or_default() == "AAA 吳" && std::fs::read_to_string(d1.join(&nb)).unwrap_or_default() == "BBB", "檔案用原始名稱落地，內容正確（不是 $R 名稱）");
+    r.check(std::fs::read_to_string(d1.join(&nd).join("深").join("內.txt")).unwrap_or_default() == "XXX", "資料夾連內容整個搬出來");
+    r.check(!src.join(&na).exists(), "沒有回到原位置（是搬到拖放位置）");
+    r.check(items.iter().all(|i| !r_exists(i) && !i_exists(i)), "$R 與 $I 都不在了（項目離開回收筒）");
+    r.check(mine(&names).is_empty(), "回收筒清單不再列出");
+
+    // 同名衝突：保留兩者 → a (2)；略過 → 留在回收筒
+    let nc = format!("吳拖出_c_{}.txt", tag);
+    std::fs::write(src.join(&nc), "bin 版").unwrap();
+    std::fs::write(d1.join(&nc), "既有版").unwrap();
+    let _ = fastfm_core::fsops::trash_many(&[src.join(&nc)]);
+    let items = mine(&[nc.clone()]);
+    let rep = restore_items_to(&*bin, &items, Some(&d1), &|p: &Path| p.symlink_metadata().is_ok(), &mut |_, _| fastfm_core::ops::Conflict::KeepBoth, &mut |p| no_trash(p), &ctl, &|| false, &mut |_, _| fastfm_core::elevate::Denied::Skip);
+    let stem = nc.trim_end_matches(".txt");
+    r.check(rep.errors.is_empty() && std::fs::read_to_string(d1.join(&nc)).unwrap_or_default() == "既有版" && std::fs::read_to_string(d1.join(format!("{} (2).txt", stem))).unwrap_or_default() == "bin 版", &format!("同名：保留兩者（既有不被覆蓋，新的叫 {} (2).txt）errors={:?}", stem, rep.errors));
+    std::fs::write(src.join(&nc), "bin 版2").unwrap();
+    let _ = fastfm_core::fsops::trash_many(&[src.join(&nc)]);
+    let items = mine(&[nc.clone()]);
+    let rep = restore_items_to(&*bin, &items, Some(&d1), &|p: &Path| p.symlink_metadata().is_ok(), &mut |_, _| fastfm_core::ops::Conflict::Skip, &mut |p| no_trash(p), &ctl, &|| false, &mut |_, _| fastfm_core::elevate::Denied::Skip);
+    r.check(rep.skipped == 1 && mine(&[nc.clone()]).len() == 1 && std::fs::read_to_string(d1.join(&nc)).unwrap_or_default() == "既有版", "同名：略過 → 項目留在回收筒、既有檔案不動");
+    let left = mine(&[nc.clone()]);
+    let _ = bin.purge(&left); // 清掉自己的測試項目
+
+    // B. 放到 Shell 的放置目標（等於在檔案總管把回收筒項目拖進資料夾）：用回收筒資料夾自己的 IDataObject
+    let ne = format!("吳殼拖_e_{}.txt", tag);
+    let nf = format!("吳殼拖_資料夾_{}", tag);
+    std::fs::write(src.join(&ne), "EEE 吳").unwrap();
+    std::fs::create_dir_all(src.join(&nf)).unwrap();
+    std::fs::write(src.join(&nf).join("g.txt"), "GGG").unwrap();
+    let names2 = vec![ne.clone(), nf.clone()];
+    let _ = fastfm_core::fsops::trash_many(&names2.iter().map(|n| src.join(n)).collect::<Vec<_>>());
+    let items2 = mine(&names2);
+    r.check(items2.len() == 2, &format!("再送 2 個自己的項目進回收筒（找到 {}）", items2.len()));
+    match crate::binshell::probe(&items2) {
+        Ok(p) => {
+            r.check(p.matched == 2, &format!("Shell 回收筒資料夾找到對應項目 {}/2", p.matched));
+            let masked: Vec<String> = p.hdrop.iter().map(|x| x.to_string_lossy().split('\\').map(|seg| if seg.starts_with("S-1-") { "S-1-…".to_string() } else { seg.to_string() }).collect::<Vec<_>>().join("\\")).collect();
+            r.line(&format!("    資料物件格式：Shell IDList={} FileGroupDescriptorW={} PreferredDropEffect(設定後)={} CF_HDROP={:?}", p.has_shell_idlist, p.has_file_group_descriptor, p.has_preferred_effect, masked));
+            r.check(p.has_shell_idlist, "資料物件含 Shell IDList Array（檔案總管/桌面靠它處理）");
+        }
+        Err(e) => r.check(false, &format!("probe 失敗：{}", e)),
+    }
+    let t = Instant::now();
+    let res = crate::binshell::drop_on_folder(&items2, &d2);
+    r.line(&format!("    Shell 放置結果：{:?} ({})", res, ms(t.elapsed())));
+    let got_e = std::fs::read_to_string(d2.join(&ne)).ok();
+    let got_g = std::fs::read_to_string(d2.join(&nf).join("g.txt")).ok();
+    let names_in_d2: Vec<String> = std::fs::read_dir(&d2).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+    r.line(&format!("    目的資料夾內容：{:?}", names_in_d2));
+    r.check(res.is_ok() && got_e.as_deref() == Some("EEE 吳") && got_g.as_deref() == Some("GGG"), "Shell 放置：用原始名稱落地（檔案＋資料夾）");
+    let remain = mine(&names2);
+    r.check(remain.is_empty(), &format!("Shell 放置後項目離開回收筒（剩 {}）；效果={:?}", remain.len(), res.as_ref().ok()));
+    if !remain.is_empty() {
+        let _ = bin.purge(&remain);
+    }
+    let total_after = bin.list().map(|v| v.len()).unwrap_or(0);
+    r.check(total_after == total_before, &format!("回收筒總數 {} → {}（沒有動到別人的項目）", total_before, total_after));
 }

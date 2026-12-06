@@ -99,7 +99,8 @@ enum JobKind {
     Extract { zip: PathBuf, dest: PathBuf },
     Compress { srcs: Vec<PathBuf>, dest_zip: PathBuf },
     /// 從資源回收筒還原
-    Restore { items: Vec<BinItem> },
+    /// dest＝拖放到這個資料夾（原始名稱落地）；None＝還原到原位置
+    Restore { items: Vec<BinItem>, dest: Option<PathBuf> },
     /// 送資源回收筒（權限不足時可提權）
     Trash { paths: Vec<PathBuf> },
 }
@@ -183,7 +184,8 @@ fn job_label(k: &JobKind) -> String {
         JobKind::Transfer { srcs, mov, .. } => format!("{} {} 個項目", if *mov { "移動" } else { "複製" }, srcs.len()),
         JobKind::Extract { zip, .. } => format!("解壓縮 {}", zip.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
         JobKind::Compress { dest_zip, .. } => format!("壓縮成 {}", dest_zip.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
-        JobKind::Restore { items } => format!("還原 {} 個項目", items.len()),
+        JobKind::Restore { items, dest: None } => format!("還原 {} 個項目", items.len()),
+        JobKind::Restore { items, dest: Some(d) } => format!("從資源回收筒移動 {} 個項目到 {}", items.len(), d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| d.display().to_string())),
         JobKind::Trash { paths } => format!("刪除 {} 個項目（資源回收筒）", paths.len()),
     }
 }
@@ -242,6 +244,8 @@ pub struct WinState {
     preview: Preview,
     focus_search: Option<usize>,
     dragging_out: bool,
+    /// 從資源回收筒拖出去之後，要再重新整理回收筒清單的時間點（檔案總管的搬移是非同步的）
+    bin_refresh_at: Vec<Instant>,
     tab_switch: bool,
     /// 建立時的位置（給 ViewportBuilder，之後不再變，避免和使用者拖曳互相拉扯）
     init: WinGeom,
@@ -329,6 +333,7 @@ impl WinState {
             preview: Preview::default(),
             focus_search: None,
             dragging_out: false,
+            bin_refresh_at: vec![],
             tab_switch: false,
             init: geom,
             geom,
@@ -392,6 +397,8 @@ pub struct App {
     tz: i64,
     pane_rects: [Rect; 2],
     dragging_out: bool,
+    /// 從資源回收筒拖出去之後，要再重新整理回收筒清單的時間點（檔案總管的搬移是非同步的）
+    bin_refresh_at: Vec<Instant>,
     pub log_actions: Vec<String>,
     jobs: VecDeque<JobKind>,
     job: Option<Job>,
@@ -538,6 +545,7 @@ impl App {
             tz: crate::pane::local_offset_secs(),
             pane_rects: [Rect::NOTHING; 2],
             dragging_out: false,
+            bin_refresh_at: vec![],
             log_actions: vec![],
             jobs: VecDeque::new(),
             job: None,
@@ -817,16 +825,19 @@ impl App {
                     let undo = (!trashed.is_empty()).then(|| UndoRec::Trashed(trashed.clone()));
                     (OpDone { msg, refresh, trashed, select: None }, undo)
                 }
-                JobKind::Restore { items } => {
+                JobKind::Restore { items, dest } => {
                     let bin = crate::recyclebin::bin();
                     let mut apply_all: Option<Conflict> = None;
                     let tx2 = tx.clone();
                     let ctx3 = ctx2.clone();
                     let tz = crate::pane::local_offset_secs();
                     let exists = |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok();
-                    let rep = fastfm_core::recycle::restore_items(
+                    let mut pol = AdminPolicy::default();
+                    let (tx5, ctx5) = (tx.clone(), ctx2.clone());
+                    let mut rep = fastfm_core::recycle::restore_items_to(
                         &*bin,
                         &items,
+                        dest.as_deref(),
                         &exists,
                         &mut |it, target| {
                             if let Some(c) = apply_all {
@@ -853,15 +864,47 @@ impl App {
                             }
                         },
                         &mut |p| fsops::trash_many(&[p.to_path_buf()]).map_err(|e| e.to_string()),
+                        &ctl2,
                         &|| ctl2.cancel.load(Ordering::Relaxed),
+                        &mut |it, target| {
+                            // 目的資料夾要系統管理員權限：問使用者（一批只會跳一次 UAC）
+                            let op = [ElevOp::Copy { src: PathBuf::from(&it.id), dst: target.to_path_buf(), merge: false }];
+                            pol.decide(|| ask_denied(&tx5, &ctx5, &op))
+                        },
                     );
+                    // 以系統管理員複製出去的項目：確認目的地真的有了，才把回收筒裡的原件清掉（項目離開回收筒）
+                    let mut elev_note = String::new();
+                    if !rep.elevate.is_empty() {
+                        let ops: Vec<ElevOp> = rep.elevate.iter().map(|(it, t)| ElevOp::Copy { src: PathBuf::from(&it.id), dst: t.clone(), merge: false }).collect();
+                        let (eok, eerr, uac) = run_elevated(&*elev, &ops);
+                        let mut moved = vec![];
+                        for (it, t) in &rep.elevate {
+                            if t.symlink_metadata().is_ok() {
+                                moved.push(it.clone());
+                                rep.restored.push(t.clone());
+                            }
+                        }
+                        if !moved.is_empty() {
+                            let _ = bin.purge(&moved);
+                        }
+                        elev_note = elevated_note(eok, &eerr, &uac, 0);
+                    }
                     let mut refresh = vec![PathBuf::from(platform::BIN_PATH)];
-                    for it in &items {
-                        if !refresh.contains(&it.original_parent) {
-                            refresh.push(it.original_parent.clone());
+                    match &dest {
+                        Some(d) => refresh.push(d.clone()),
+                        None => {
+                            for it in &items {
+                                if !refresh.contains(&it.original_parent) {
+                                    refresh.push(it.original_parent.clone());
+                                }
+                            }
                         }
                     }
-                    let mut msg = format!("已還原 {} 個項目", rep.restored.len());
+                    let mut msg = match &dest {
+                        None => format!("已還原 {} 個項目", rep.restored.len()),
+                        Some(d) => format!("已從資源回收筒移動 {} 個項目到「{}」", rep.restored.len(), d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| d.display().to_string())),
+                    };
+                    msg.push_str(&elev_note);
                     if rep.skipped > 0 {
                         msg.push_str(&format!("，略過 {} 項", rep.skipped));
                     }
@@ -987,7 +1030,7 @@ impl App {
             }
             self.log_actions.push(format!("undo {}", rec.describe()));
             self.undo = None;
-            self.enqueue(JobKind::Restore { items }, ctx);
+            self.enqueue(JobKind::Restore { items, dest: None }, ctx);
             return;
         }
         let dirs = undo_dirs(&rec);
@@ -1312,7 +1355,7 @@ impl App {
                 let items = self.bin_selection(pi);
                 if !items.is_empty() {
                     self.log_actions.push(format!("bin restore {}", items.len()));
-                    self.enqueue(JobKind::Restore { items }, ctx);
+                    self.enqueue(JobKind::Restore { items, dest: None }, ctx);
                 }
             }
             Action::BinPurge => {
@@ -1586,6 +1629,11 @@ impl App {
             Action::Drop { paths, dest, mov } => {
                 self.active = pi;
                 self.transfer(paths, dest, mov, ctx);
+            }
+            Action::BinDrop { items, dest } => {
+                self.active = pi;
+                self.log_actions.push(format!("bin drop {} -> {}", items.len(), dest.display()));
+                self.enqueue(JobKind::Restore { items, dest: Some(dest) }, ctx);
             }
             Action::Extract { zip, to_folder } => {
                 let Some(parent) = zip.parent().map(|p| p.to_path_buf()) else { return };
@@ -2250,6 +2298,7 @@ impl App {
         for (pi, a) in actions {
             self.handle_action(pi, a, ctx);
         }
+        self.poll_bin_refresh(ctx);
         self.drag_feedback(ctx);
         self.tab_drag(ctx);
         self.external_drop(ctx);
@@ -2322,6 +2371,25 @@ impl App {
         if let Some(p) = pos {
             if down && !screen.shrink(2.0).contains(p) && !self.dragging_out {
                 self.dragging_out = true;
+                if cfg!(windows) && pl.bin.is_some() {
+                    // 資源回收筒 → 外部：用 Shell 回收筒自己的資料物件，目標（桌面／檔案總管…）負責搬出來、用原始名稱
+                    let items = pl.bin.clone().unwrap_or_default();
+                    egui::DragAndDrop::clear_payload(ctx);
+                    let r = crate::binshell::drag_out(&items);
+                    crate::log(&format!("bin drag_out {} items result {:?}", items.len(), r));
+                    self.log_actions.push(format!("bin drag_out {}", items.len()));
+                    match r {
+                        Ok(eff) if eff != 0 => self.status = format!("已從資源回收筒拖出 {} 個項目", items.len()),
+                        Ok(_) => {}
+                        Err(e) => self.status = format!("無法從資源回收筒拖出：{}", e),
+                    }
+                    // 放開後立刻重新整理；檔案總管的搬移是背景執行，之後再補幾次
+                    self.refresh_bin_tabs(ctx);
+                    let now = Instant::now();
+                    self.bin_refresh_at = [300u64, 1000, 2500].iter().map(|ms| now + Duration::from_millis(*ms)).collect();
+                    ctx.request_repaint_after(Duration::from_millis(300));
+                    return;
+                }
                 if cfg!(windows) {
                     let paths = pl.paths.clone();
                     egui::DragAndDrop::clear_payload(ctx);
@@ -2341,7 +2409,16 @@ impl App {
                 self.dragging_out = false;
             }
             let m = ctx.input(|i| i.modifiers);
-            let hint = if m.command || m.ctrl { "複製" } else if m.shift { "移動" } else { "同磁碟移動 · Ctrl 複製 · Shift 移動" };
+            // 游標停在放置目標上時，和檔案總管一樣顯示「移動至 <名稱>」
+            let tgt = ctx.data_mut(|d| d.remove_temp::<(String, bool)>(egui::Id::new("fastfm_drop_target")));
+            let hint = match (&tgt, pl.bin.is_some()) {
+                (Some((n, true)), _) => format!("移動至 {}", n),
+                (Some((n, false)), _) => format!("複製到 {}", n),
+                (None, true) => "拖到資料夾＝移動出來還原".to_string(),
+                (None, false) if m.command || m.ctrl => "複製".to_string(),
+                (None, false) if m.shift => "移動".to_string(),
+                (None, false) => "同磁碟移動 · Ctrl 複製 · Shift 移動".to_string(),
+            };
             let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("dragtip")));
             let text = format!("{} {} 個項目 · {}", ph::FILES, pl.paths.len(), hint);
             let font = FontId::proportional(13.0);
@@ -2357,6 +2434,32 @@ impl App {
         }
     }
 
+    /// 重新整理所有開著資源回收筒的分頁（拖出去還原之後清單要馬上更新）
+    fn refresh_bin_tabs(&mut self, ctx: &egui::Context) {
+        for p in &mut self.panes {
+            for t in &mut p.tabs {
+                if t.in_bin && t.mode == Mode::Dir {
+                    t.reload(ctx);
+                }
+            }
+        }
+    }
+
+    fn poll_bin_refresh(&mut self, ctx: &egui::Context) {
+        if self.bin_refresh_at.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let due = self.bin_refresh_at.iter().filter(|t| **t <= now).count();
+        if due > 0 {
+            self.bin_refresh_at.retain(|t| *t > now);
+            self.refresh_bin_tabs(ctx);
+        }
+        if let Some(next) = self.bin_refresh_at.iter().min() {
+            ctx.request_repaint_after(next.saturating_duration_since(now));
+        }
+    }
+
     fn external_drop(&mut self, ctx: &egui::Context) {
         let files: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if files.is_empty() {
@@ -2368,6 +2471,18 @@ impl App {
             Some(p) if self.pane_rects[0].contains(p) => 0,
             _ => self.active,
         };
+        // 從資源回收筒拖來的（別的 FastFM 視窗、或其他程式轉手）：路徑是 $R 開頭的回收筒內部檔名，
+        // 要用原始名稱搬出來，而不是把 $Rxxxx 複製過去
+        if files.iter().all(|f| fastfm_core::rbin::is_bin_r_path(f.as_os_str())) {
+            if let (Some(d), Ok(all)) = (self.current_dir_of(pi), crate::recyclebin::bin().list()) {
+                let items = fastfm_core::rbin::match_dropped(&all, &files);
+                if !items.is_empty() {
+                    self.log_actions.push(format!("bin external drop {}", items.len()));
+                    self.enqueue(JobKind::Restore { items, dest: Some(d) }, ctx);
+                    return;
+                }
+            }
+        }
         match self.current_dir_of(pi) {
             Some(d) => {
                 // 和檔案總管一樣：Ctrl＝複製、Shift＝移動、否則同磁碟移動／跨磁碟複製
@@ -3516,6 +3631,7 @@ impl App {
         std::mem::swap(&mut self.preview, &mut w.preview);
         std::mem::swap(&mut self.focus_search, &mut w.focus_search);
         std::mem::swap(&mut self.dragging_out, &mut w.dragging_out);
+        std::mem::swap(&mut self.bin_refresh_at, &mut w.bin_refresh_at);
         std::mem::swap(&mut self.tab_switch, &mut w.tab_switch);
     }
 

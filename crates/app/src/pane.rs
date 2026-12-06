@@ -98,6 +98,8 @@ pub enum Mode {
 /// 拖曳中的檔案
 pub struct DragPayload {
     pub paths: Vec<PathBuf>,
+    /// 從資源回收筒拖出來的項目（paths 是它們的原始路徑，只用來顯示數量與名稱）
+    pub bin: Option<Vec<BinItem>>,
 }
 
 /// 窗格回報給 App 的動作
@@ -123,6 +125,8 @@ pub enum Action {
     ShellMenu,
     Pin(PathBuf),
     Drop { paths: Vec<PathBuf>, dest: PathBuf, mov: bool },
+    /// 把資源回收筒的項目拖進資料夾：搬出來（原始名稱），不是還原到原位置
+    BinDrop { items: Vec<BinItem>, dest: PathBuf },
     /// 解壓縮 zip（to_folder：解到同名資料夾）
     Extract { zip: PathBuf, to_folder: bool },
     Compress,
@@ -1079,6 +1083,32 @@ fn drag_valid(paths: &[PathBuf], dest: &Path) -> bool {
     !paths.is_empty() && paths.iter().all(|p| p.parent() != Some(dest) && !dest.starts_with(p))
 }
 
+/// 拖曳內容放到真實資料夾 dest 有沒有意義（回收筒項目放到任何資料夾都可以，含原本的資料夾）
+pub fn drop_ok(pl: &DragPayload, dest: &Path) -> bool {
+    match &pl.bin {
+        Some(items) => !items.is_empty() && !platform::is_virtual(dest),
+        None => drag_valid(&pl.paths, dest),
+    }
+}
+
+/// 放開時要執行的動作
+pub fn drop_action(ctx: &egui::Context, pl: &DragPayload, dest: &Path) -> Action {
+    match &pl.bin {
+        Some(items) => Action::BinDrop { items: items.clone(), dest: dest.to_path_buf() },
+        None => Action::Drop { paths: pl.paths.clone(), dest: dest.to_path_buf(), mov: drop_is_move(ctx, &pl.paths, dest) },
+    }
+}
+
+/// 游標正停在這個放置目標上：讓拖曳提示顯示「移動至 <名稱>」（下一幀由 App 讀走）
+pub fn note_drop_target(ctx: &egui::Context, pl: &DragPayload, dest: &Path) {
+    let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dest.display().to_string());
+    let mov = match &pl.bin {
+        Some(_) => true,
+        None => drop_is_move(ctx, &pl.paths, dest),
+    };
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("fastfm_drop_target"), (name, mov)));
+}
+
 pub struct ItemInfo {
     pub path: PathBuf,
     pub is_dir: bool,
@@ -1572,11 +1602,11 @@ impl Tab {
                     let mut drop_hl = false;
                     if e.is_dir && !in_zip && !in_bin {
                         if let Some(pl) = &payload {
-                            if row.contains_pointer() && drag_valid(&pl.paths, &e.path) {
+                            if row.contains_pointer() && drop_ok(pl, &e.path) {
                                 drop_hl = true;
+                                note_drop_target(&ctx, pl, &e.path);
                                 if let Some(pl) = row.dnd_release_payload::<DragPayload>() {
-                                    let mov = drop_is_move(&ctx, &pl.paths, &e.path);
-                                    actions.push(Action::Drop { paths: pl.paths.clone(), dest: e.path.to_path_buf(), mov });
+                                    actions.push(drop_action(&ctx, &pl, &e.path));
                                 }
                             }
                         }
@@ -1864,11 +1894,25 @@ impl Tab {
                             self.status = "壓縮檔內的項目請先解壓縮再拖放".into();
                             continue;
                         }
-                        if self.in_bin || root_view {
+                        if root_view {
+                            continue;
+                        }
+                        if self.in_bin {
+                            // 資源回收筒：拖出去＝搬出來還原（原始名稱）；放到哪裡由放置目標決定
+                            let mut ids: Vec<u32> = self.view.iter().copied().filter(|i| self.selected.contains(i)).collect();
+                            if ids.is_empty() {
+                                ids.push(self.view[pos]);
+                            }
+                            let items: Vec<BinItem> = ids.iter().filter_map(|&i| self.bin_items.get(i as usize).cloned()).collect();
+                            if !items.is_empty() {
+                                let paths = items.iter().map(|b| b.original_path()).collect();
+                                egui::DragAndDrop::set_payload(&ctx, DragPayload { paths, bin: Some(items) });
+                                clicked_any = true;
+                            }
                             continue;
                         }
                         let paths = self.selected_paths();
-                        egui::DragAndDrop::set_payload(&ctx, DragPayload { paths });
+                        egui::DragAndDrop::set_payload(&ctx, DragPayload { paths, bin: None });
                         clicked_any = true;
                     }
                     Ev::BoxStart(o) => {
@@ -1924,11 +1968,11 @@ impl Tab {
 
             // 拖放到窗格空白處＝放進目前資料夾
             if let Some(pl) = &payload {
-                if self.mode == Mode::Dir && !self.in_zip && !platform::is_virtual(&self.path) && bg.contains_pointer() && drag_valid(&pl.paths, &self.path) {
+                if self.mode == Mode::Dir && !self.in_zip && !platform::is_virtual(&self.path) && bg.contains_pointer() && drop_ok(pl, &self.path) {
                     painter.rect_stroke(clip.shrink(2.0), 6.0, Stroke::new(2.0_f32, acc.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+                    note_drop_target(&ctx, pl, &self.path);
                     if let Some(pl) = bg.dnd_release_payload::<DragPayload>() {
-                        let mov = drop_is_move(&ctx, &pl.paths, &self.path);
-                        actions.push(Action::Drop { paths: pl.paths.clone(), dest: self.path.clone(), mov });
+                        actions.push(drop_action(&ctx, &pl, &self.path));
                     }
                 }
             }
@@ -2279,6 +2323,19 @@ impl Pane {
                 } else if resp.clicked() {
                     self.active = i;
                     actions.push(Action::Activate);
+                }
+                // 把檔案（或資源回收筒的項目）拖到分頁上＝放進那個分頁的資料夾
+                let tab_dir = self.tabs[i].mode == Mode::Dir && !self.tabs[i].in_zip && !platform::is_virtual(&self.tabs[i].path);
+                if tab_dir {
+                    if let Some(pl) = egui::DragAndDrop::payload::<DragPayload>(ui.ctx()) {
+                        if resp.contains_pointer() && drop_ok(&pl, &self.tabs[i].path) {
+                            ui.painter().rect_stroke(r.shrink(1.0), 6.0, Stroke::new(1.5_f32, theme::accent(s)), egui::StrokeKind::Inside);
+                            note_drop_target(ui.ctx(), &pl, &self.tabs[i].path);
+                            if let Some(pl) = resp.dnd_release_payload::<DragPayload>() {
+                                actions.push(drop_action(ui.ctx(), &pl, &self.tabs[i].path));
+                            }
+                        }
+                    }
                 }
                 let resp = if !dragging_tab { resp.on_hover_text(self.tabs[i].path.display().to_string()) } else { resp };
                 resp.context_menu(|ui| {

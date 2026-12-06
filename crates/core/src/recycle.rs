@@ -28,6 +28,11 @@ pub trait RecycleBin: Send + Sync {
     fn restore(&self, items: &[BinItem]) -> Result<(), String>;
     /// 永久刪除（只用在回收筒內的「永久刪除」與「清空」）
     fn purge(&self, items: &[BinItem]) -> Result<(), String>;
+    /// 把項目「搬出」到 parent/name（拖放到資料夾）：用原始名稱落地、離開回收筒（`$I` 一併移除）。
+    /// 呼叫端已確認目的地不存在。Ok(false)＝取消。不支援的回收筒回傳錯誤。
+    fn restore_to(&self, _item: &BinItem, _parent: &Path, _name: &str, _ctl: &crate::ops::OpCtl) -> Result<bool, String> {
+        Err("這個資源回收筒不支援拖放還原".into())
+    }
 }
 
 #[derive(Default, Debug)]
@@ -37,6 +42,8 @@ pub struct RestoreReport {
     pub errors: Vec<String>,
     /// 保留兩者時改用的新名稱（原名, 新名）
     pub renamed: Vec<(String, String)>,
+    /// 權限不足、使用者同意以系統管理員執行的項目（項目, 完整目標路徑）
+    pub elevate: Vec<(BinItem, PathBuf)>,
 }
 
 /// 同資料夾內不重複的名稱：a.txt → a (2).txt
@@ -67,12 +74,30 @@ pub fn restore_items(
     trash_existing: &mut dyn FnMut(&Path) -> Result<(), String>,
     cancel: &dyn Fn() -> bool,
 ) -> RestoreReport {
+    restore_items_to(bin, items, None, exists, ask, trash_existing, &crate::ops::OpCtl::default(), &|| cancel(), &mut |_, _| crate::elevate::Denied::Skip)
+}
+
+/// 同 restore_items；`dest` 有值＝拖放到那個資料夾（用原始名稱落地，不是還原到原位置）。
+/// 遇到權限不足呼叫 `denied(項目, 目標)`：Elevate＝收進 report.elevate、Skip、Cancel。
+#[allow(clippy::too_many_arguments)]
+pub fn restore_items_to(
+    bin: &dyn RecycleBin,
+    items: &[BinItem],
+    dest: Option<&Path>,
+    exists: &dyn Fn(&Path) -> bool,
+    ask: &mut dyn FnMut(&BinItem, &Path) -> Conflict,
+    trash_existing: &mut dyn FnMut(&Path) -> Result<(), String>,
+    ctl: &crate::ops::OpCtl,
+    cancel: &dyn Fn() -> bool,
+    denied: &mut dyn FnMut(&BinItem, &Path) -> crate::elevate::Denied,
+) -> RestoreReport {
     let mut rep = RestoreReport::default();
     for it in items {
         if cancel() {
             break;
         }
-        let target = it.original_path();
+        let parent: PathBuf = dest.map(|d| d.to_path_buf()).unwrap_or_else(|| it.original_parent.clone());
+        let target = parent.join(&it.name);
         let mut item = it.clone();
         if exists(&target) {
             match ask(it, &target) {
@@ -87,14 +112,24 @@ pub fn restore_items(
                     }
                 }
                 Conflict::KeepBoth => {
-                    let n = unique_name(&it.original_parent, &it.name, exists);
+                    let n = unique_name(&parent, &it.name, exists);
                     rep.renamed.push((it.name.clone(), n.clone()));
                     item.name = n;
                 }
             }
         }
-        match bin.restore(std::slice::from_ref(&item)) {
-            Ok(()) => rep.restored.push(item.original_path()),
+        let res = match dest {
+            None => bin.restore(std::slice::from_ref(&item)).map(|_| true),
+            Some(d) => bin.restore_to(&item, d, &item.name, ctl),
+        };
+        match res {
+            Ok(true) => rep.restored.push(parent.join(&item.name)),
+            Ok(false) => break, // 取消
+            Err(e) if dest.is_some() && crate::elevate::is_denied_msg(&e) => match denied(&item, &parent.join(&item.name)) {
+                crate::elevate::Denied::Elevate => rep.elevate.push((item.clone(), parent.join(&item.name))),
+                crate::elevate::Denied::Skip => rep.skipped += 1,
+                crate::elevate::Denied::Cancel => break,
+            },
             Err(e) => rep.errors.push(format!("{}：{}", it.name, e)),
         }
     }
@@ -150,6 +185,21 @@ mod sys {
         fn purge(&self, items: &[BinItem]) -> Result<(), String> {
             let items = resolve(items)?;
             os_limited::purge_all(items).map_err(|e| e.to_string())
+        }
+        fn restore_to(&self, item: &BinItem, parent: &Path, name: &str, ctl: &crate::ops::OpCtl) -> Result<bool, String> {
+            #[cfg(windows)]
+            {
+                // 項目 id 就是實體 $R 路徑：直接搬出並移除 $I（不經 Shell，瞬間完成）
+                if !crate::rbin::is_bin_r_path(&item.id) {
+                    return Err(format!("找不到「{}」在資源回收筒內的位置", item.name));
+                }
+                crate::rbin::move_r_out(Path::new(&item.id), &parent.join(name), ctl).map_err(|e| e.to_string())
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (item, parent, name, ctl);
+                Err("只支援 Windows".into())
+            }
         }
     }
 
@@ -251,6 +301,16 @@ impl RecycleBin for FakeBin {
             all.retain(|x| x.id != it.id);
         }
         Ok(())
+    }
+    fn restore_to(&self, item: &BinItem, parent: &Path, name: &str, _ctl: &crate::ops::OpCtl) -> Result<bool, String> {
+        let dst = parent.join(name);
+        if dst.exists() {
+            return Err(format!("目的地已有同名項目：{}", dst.display()));
+        }
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        std::fs::rename(self.store.join(&item.id), &dst).map_err(|e| e.to_string())?;
+        self.items.lock().unwrap().retain(|x| x.id != item.id);
+        Ok(true)
     }
     fn purge(&self, items: &[BinItem]) -> Result<(), String> {
         let mut all = self.items.lock().unwrap();
@@ -360,5 +420,111 @@ mod tests {
         let rep = restore_items(&bin, &items, &|p: &Path| p.exists(), &mut |_, _| Conflict::Skip, &mut |_| Ok(()), &|| true);
         assert!(rep.restored.is_empty());
         assert_eq!(bin.list().unwrap().len(), 1);
+    }
+
+    fn to_dest(bin: &FakeBin, dest: &Path, choice: Conflict) -> RestoreReport {
+        let items = bin.list().unwrap();
+        restore_items_to(bin, &items, Some(dest), &|p: &Path| p.exists(), &mut |_, _| choice, &mut |p| std::fs::remove_file(p).map_err(|e| e.to_string()), &crate::ops::OpCtl::default(), &|| false, &mut |_, _| crate::elevate::Denied::Skip)
+    }
+
+    #[test]
+    fn drag_to_folder_multi_select_folder_original_names() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("h");
+        let dest = d.path().join("dest");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        let bin = FakeBin::new(d.path().join("bin"));
+        std::fs::write(home.join("a.txt"), "A").unwrap();
+        std::fs::write(home.join("吳 b.txt"), "B").unwrap();
+        std::fs::create_dir_all(home.join("資料夾").join("sub")).unwrap();
+        std::fs::write(home.join("資料夾").join("sub").join("x.txt"), "X").unwrap();
+        for n in ["a.txt", "吳 b.txt", "資料夾"] {
+            bin.put(&home.join(n), 1).unwrap();
+        }
+        let rep = to_dest(&bin, &dest, Conflict::Skip);
+        assert_eq!(rep.restored.len(), 3, "{:?}", rep.errors);
+        assert_eq!(std::fs::read_to_string(dest.join("a.txt")).unwrap(), "A");
+        assert_eq!(std::fs::read_to_string(dest.join("吳 b.txt")).unwrap(), "B");
+        assert_eq!(std::fs::read_to_string(dest.join("資料夾").join("sub").join("x.txt")).unwrap(), "X");
+        assert!(!home.join("a.txt").exists(), "是搬到拖放位置，不是回到原位");
+        assert!(bin.list().unwrap().is_empty(), "三個項目都要離開回收筒");
+    }
+
+    #[test]
+    fn drag_to_folder_name_collision_like_explorer() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("h");
+        let dest = d.path().join("dest");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        let bin = FakeBin::new(d.path().join("bin"));
+        for n in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(home.join(n), format!("bin-{}", n)).unwrap();
+            bin.put(&home.join(n), 1).unwrap();
+            std::fs::write(dest.join(n), format!("old-{}", n)).unwrap();
+        }
+        let items = bin.list().unwrap();
+        // a＝兩者都保留、b＝略過、c＝取代（既有的送去「回收筒」）
+        let mut n = 0;
+        let rep = restore_items_to(
+            &bin,
+            &items,
+            Some(&dest),
+            &|p: &Path| p.exists(),
+            &mut |_, _| {
+                n += 1;
+                [Conflict::KeepBoth, Conflict::Skip, Conflict::Replace][n - 1]
+            },
+            &mut |p| std::fs::remove_file(p).map_err(|e| e.to_string()),
+            &crate::ops::OpCtl::default(),
+            &|| false,
+            &mut |_, _| crate::elevate::Denied::Skip,
+        );
+        assert_eq!(std::fs::read_to_string(dest.join("a.txt")).unwrap(), "old-a.txt", "既有的不被覆蓋");
+        assert_eq!(std::fs::read_to_string(dest.join("a (2).txt")).unwrap(), "bin-a.txt", "保留兩者：原名加 (2)");
+        assert_eq!(std::fs::read_to_string(dest.join("b.txt")).unwrap(), "old-b.txt");
+        assert_eq!(std::fs::read_to_string(dest.join("c.txt")).unwrap(), "bin-c.txt");
+        assert_eq!(rep.skipped, 1);
+        assert_eq!(rep.renamed, vec![("a.txt".to_string(), "a (2).txt".to_string())]);
+        // 只剩被略過的 b 還在回收筒
+        let left: Vec<String> = bin.list().unwrap().into_iter().map(|i| i.name).collect();
+        assert_eq!(left, vec!["b.txt"]);
+    }
+
+    #[test]
+    fn drag_to_folder_denied_goes_to_elevate_list_or_cancels() {
+        struct Deny(FakeBin);
+        impl RecycleBin for Deny {
+            fn list(&self) -> Result<Vec<BinItem>, String> {
+                self.0.list()
+            }
+            fn restore(&self, i: &[BinItem]) -> Result<(), String> {
+                self.0.restore(i)
+            }
+            fn purge(&self, i: &[BinItem]) -> Result<(), String> {
+                self.0.purge(i)
+            }
+            fn restore_to(&self, _: &BinItem, _: &Path, _: &str, _: &crate::ops::OpCtl) -> Result<bool, String> {
+                Err("Access is denied. (os error 5)".into())
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let bin = Deny(FakeBin::new(d.path().join("bin")));
+        for n in ["a", "b"] {
+            std::fs::write(d.path().join(n), "x").unwrap();
+            bin.0.put(&d.path().join(n), 1).unwrap();
+        }
+        let items = bin.list().unwrap();
+        let go = |choice: crate::elevate::Denied| {
+            let mut c = Some(choice);
+            restore_items_to(&bin, &items, Some(&d.path().join("dest")), &|_| false, &mut |_, _| Conflict::Skip, &mut |_| Ok(()), &crate::ops::OpCtl::default(), &|| false, &mut |_, _| c.take().unwrap_or(crate::elevate::Denied::Skip))
+        };
+        let rep = go(crate::elevate::Denied::Elevate);
+        assert_eq!(rep.elevate.len(), 1);
+        assert_eq!(rep.elevate[0].1, d.path().join("dest").join("a"));
+        assert_eq!(rep.skipped, 1);
+        let rep = go(crate::elevate::Denied::Cancel);
+        assert!(rep.elevate.is_empty() && rep.restored.is_empty() && rep.errors.is_empty());
     }
 }

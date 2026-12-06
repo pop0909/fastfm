@@ -1,5 +1,5 @@
 //! 左側導覽窗格：常用資料夾、已釘選、磁碟。可點擊、中鍵開新分頁、右鍵選單、當拖放目標。
-use crate::pane::{drop_is_move, Action, DragPayload};
+use crate::pane::{Action, DragPayload};
 use crate::platform;
 use crate::settings::Settings;
 use crate::testhook::rec;
@@ -64,11 +64,11 @@ pub fn nav_ui(ui: &mut Ui, items: &NavItems, s: &Settings, current: &Path, reqs:
             let payload = egui::DragAndDrop::payload::<DragPayload>(ui.ctx());
             let mut hl = false;
             if let Some(pl) = &payload {
-                if resp.contains_pointer() && real && pl.paths.iter().all(|x| x.parent() != Some(path) && !path.starts_with(x)) {
+                if resp.contains_pointer() && real && crate::pane::drop_ok(pl, path) {
                     hl = true;
+                    crate::pane::note_drop_target(ui.ctx(), pl, path);
                     if let Some(pl) = resp.dnd_release_payload::<DragPayload>() {
-                        let mov = drop_is_move(ui.ctx(), &pl.paths, path);
-                        actions.push(Action::Drop { paths: pl.paths.clone(), dest: path.to_path_buf(), mov });
+                        actions.push(crate::pane::drop_action(ui.ctx(), &pl, path));
                     }
                 }
             }

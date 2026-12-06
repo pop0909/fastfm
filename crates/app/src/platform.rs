@@ -391,7 +391,7 @@ pub(crate) mod imp {
     }
 
     #[implement(IDropSource)]
-    struct DropSource;
+    pub(crate) struct DropSource;
     #[allow(non_snake_case)]
     impl IDropSource_Impl for DropSource_Impl {
         fn QueryContinueDrag(&self, esc: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
