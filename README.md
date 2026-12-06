@@ -48,6 +48,6 @@ cargo test -p fastfm
 
 ## 授權
 
-專案本身尚未選定授權條款（沒有 `LICENSE` 檔）。
+專案程式碼採用 [MIT 授權](LICENSE)。
 
 圖示使用的 [Sedgwick Ave Display](https://fonts.google.com/specimen/Sedgwick+Ave+Display) 與產生候選圖時用的 [Kaushan Script](https://fonts.google.com/specimen/Kaushan+Script) 為 SIL Open Font License 1.1，授權檔在 `crates/app/assets/fonts/`。
